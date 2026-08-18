@@ -86,5 +86,6 @@ fn print_urls(state: &AppState) {
         "[INFO] Pairing URL: {}",
         pairing_url(&ip, state.port, &state.pairing_token)
     );
+    println!("Desktop UI: http://127.0.0.1:{}/", state.port);
     println!("If the phone cannot connect, allow audiobridge-server through Windows Firewall (private networks).");
 }

@@ -1,6 +1,7 @@
 # Architecture Overview
 
-Status: **Not yet tested** (overall system; the intended behavior described here is Phase 2–7 work).
+Status: **Tested** through Phase 5 (capture, WebRTC streaming, pairing/QR, JSON control API, and the
+Next.js web UI); remaining items (embedded UI, installer, firewall rule, autostart) are Phase 7 work.
 Related: `technology-selection.md`, `audio-pipeline.md`, `networking.md`, `signaling.md`,
 `security.md`, `../decisions/ADR-001-desktop-stack.md`, `../decisions/ADR-002-webrtc-transport.md`,
 `../decisions/ADR-003-device-discovery.md`.
@@ -31,7 +32,7 @@ The host is a workspace of four crates (ADR-001):
 |---|---|
 | `crates/audio` | WASAPI loopback capture via cpal 0.17 (F32 mix format, ~10 ms event-driven), plus resampling to 48 kHz via rubato when the device mix format differs (`audio-pipeline.md`) |
 | `crates/media` | Opus encoding and the webrtc-rs v0.20.x sendonly sender, hidden behind a thin `Sender` trait so the WebRTC library can be swapped without touching the rest of the system (ADR-001) |
-| `crates/server` | axum HTTP static serving of the Next.js export (SPA fallback), the WebSocket signaling endpoint, and pairing/session management |
+| `crates/server` | axum HTTP static serving of the Next.js export (`web/out`, SPA fallback), the WebSocket signaling endpoint, pairing/session management, and a loopback-only JSON control API (`/api/status|state|settings|disconnect|volume`) |
 | `crates/app` | Binary wiring: startup order, configuration, connecting capture to media to server, lifecycle and shutdown |
 
 The crate boundaries are deliberate: `crates/audio` produces 48 kHz stereo F32 buffers and knows
@@ -39,20 +40,22 @@ nothing about the network; `crates/media` consumes buffers and produces RTP; `cr
 nothing about audio; `crates/app` glues the three together. This keeps the risky subsystems (WASAPI,
 webrtc-rs, signaling) independently testable and swappable.
 
-### 2.2 apps/receiver (Next.js static export)
+### 2.2 web/ (Next.js static export)
 
-One TypeScript codebase (Next.js static export + Tailwind + shadcn/ui, per `technology-selection.md`)
-is the only UI. It is built once with `next build`; the output is embedded into the Rust binary at
-build time, and there is no Node.js runtime on the user's machine. The same app renders both surfaces,
-selected by route:
+One TypeScript codebase (Next.js static export + Tailwind v4 + lucide-react, per
+`technology-selection.md`) is the only UI. It is built once with `next build` into `web/out`, which
+the server serves at runtime from the working directory (embedding into the binary is Phase 7 work).
+There is no Node.js runtime on the user's machine. The same app renders both surfaces, selected at
+load time from the URL:
 
-- `/` — **connection page** (desktop): shows the LAN URL(s) and the QR code, a copy button, and links
-  to settings and diagnostics. Opened in the PC's own browser at `localhost`.
-- `/receiver` — **phone page**: the Connect button, the single `<audio>` element that plays the stream,
-  and live status/latency estimates. Loaded by Safari from the PC's LAN address.
-- `/settings` — capture and network preferences (default output device, port, and similar).
-- `/diagnostics` — the test mode: capture level meters, format/sample-rate reporting, and (from Phase 2
-  on) latency and dropout measurement.
+- **Desktop dashboard** — opened at `http://127.0.0.1:<port>/` (loopback, no token). Shows the
+  pairing URL and QR, live status, the connected device list (volume/disconnect/diagnostics), and
+  Settings + Diagnostics tabs (`?view=` URL param). Polls `/api/status` every second.
+- **Receiver page** — opened at `http://<lan-ip>:<port>/?token=XXX` (any host, token present). The
+  Connect button, the single `<audio>` element that plays the stream, live latency estimate, and
+  volume control. Polls the public `/api/state` every second.
+- **Needs-token view** — any other host without a token: a calm screen explaining that a pairing
+  token is required.
 
 The receiver page is fully client-side after load: no page reloads and no server round-trips during a
 session, so a drop of the signaling WebSocket does not interrupt already-flowing audio (`signaling.md`).
@@ -64,8 +67,8 @@ session, so a drop of the signaling WebSocket does not interrupt already-flowing
    default address (primary Wi-Fi/Ethernet; `networking.md`).
 3. **Start capture.** `crates/audio` opens the WASAPI loopback stream on the default render device
    (F32, ~10 ms event-driven; `audio-pipeline.md`).
-4. **Serve the UI.** `crates/server` binds the TCP port and serves the embedded static files plus the
-   `/ws` endpoint.
+4. **Serve the UI.** `crates/server` binds the TCP port and serves the static export from `web/out`
+   plus the `/ws` endpoint and the `/api/*` control endpoints.
 5. **Phone joins.** The desktop UI displays the receiver URL and a QR code that encodes the URL with
    the pairing token. The user scans the QR with the iPhone camera (or types the URL manually), which
    opens Safari on the receiver page.
@@ -78,9 +81,9 @@ session, so a drop of the signaling WebSocket does not interrupt already-flowing
 
 ## 4. Deployment shape
 
-- **One executable.** The Next.js static export is embedded into the Rust binary at build time. The
-  shipped artifact is a single `.exe` (plus an NSIS installer in Phase 7). No runtime installs: no
-  Node.js, no WebRTC SDK, no audio drivers.
+- **One executable.** The Next.js static export is served from `web/out` at runtime today; embedding
+  it into the Rust binary (single `.exe` plus an NSIS installer) is Phase 7 work. No runtime installs:
+  no Node.js, no WebRTC SDK, no audio drivers.
 - **LAN-only.** The binary binds to LAN interfaces; media and signaling never leave the local network.
   No account, no cloud endpoint, no telemetry (`security.md`).
 - **Firewall.** A first-run firewall rule (netsh, private profile, program path) is added in Phase 7

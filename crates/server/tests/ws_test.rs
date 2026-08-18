@@ -5,6 +5,7 @@
 //! endpoint.
 
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -90,6 +91,33 @@ fn decode_chunked(body: &str) -> String {
     out
 }
 
+/// Minimal HTTP/1.1 POST with a JSON body over a raw TCP stream. Returns
+/// (status, response head, body), handling both Content-Length and chunked
+/// bodies.
+async fn http_post(addr: SocketAddr, path: &str, body: &str) -> (u16, String, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf);
+    let mut parts = text.splitn(2, "\r\n\r\n");
+    let head = parts.next().unwrap_or("");
+    let body = parts.next().unwrap_or("");
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let chunked = head.to_ascii_lowercase().contains("transfer-encoding: chunked");
+    let body = if chunked { decode_chunked(body) } else { body.to_string() };
+    (status, head.to_string(), body)
+}
+
 #[tokio::test]
 async fn ws_hello_and_stats() {
     let state = Arc::new(AppState::with_token(TOKEN.to_string()));
@@ -105,6 +133,9 @@ async fn ws_hello_and_stats() {
     assert_eq!(hello["channels"], 2);
     assert_eq!(hello["chunk_frames"], 480);
     assert_eq!(hello["buffer_ms"], 10);
+    // Default mode is stable: 20 ms frames.
+    assert_eq!(hello["ptime"], 20);
+    assert_eq!(hello["mode"], "stable");
 
     // 2. Inject a stats message after hello (the handler is subscribed by
     //    then); the client must receive it verbatim.
@@ -262,6 +293,168 @@ async fn qr_endpoint_loopback_returns_svg_with_token() {
     // The QR encodes the pairing URL; the SVG <title> carries the URL so the
     // token is assertable in the body.
     assert!(body.contains(TOKEN));
+}
+
+#[tokio::test]
+async fn api_status_loopback_returns_full_status() {
+    let state = Arc::new(AppState::with_token(TOKEN.to_string()));
+    let addr = spawn_server(Arc::clone(&state)).await;
+
+    let (status, _head, body) = http_get(addr, "/api/status").await;
+    assert_eq!(status, 200);
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["running"], true);
+    assert_eq!(json["ready"], true);
+    assert_eq!(json["token"], TOKEN);
+    assert!(json["pairing_url"].as_str().unwrap().contains(TOKEN));
+    assert_eq!(json["audio"]["codec"], "Opus");
+    assert_eq!(json["audio"]["bitrate"], 128000);
+    assert_eq!(json["audio"]["mode"], "stable");
+    assert!(json["connected"].is_null());
+    assert_eq!(json["settings"]["low_latency"], false);
+}
+
+#[tokio::test]
+async fn api_state_omits_token() {
+    let state = Arc::new(AppState::with_token(TOKEN.to_string()));
+    let addr = spawn_server(Arc::clone(&state)).await;
+
+    let (status, _head, body) = http_get(addr, "/api/state").await;
+    assert_eq!(status, 200);
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["running"], true);
+    assert_eq!(json["audio"]["codec"], "Opus");
+    // The public endpoint must not leak the token, pairing URL, or settings.
+    assert!(!body.contains("token"));
+    assert!(!body.contains("pairing_url"));
+    assert!(!body.contains("settings"));
+}
+
+#[tokio::test]
+async fn api_settings_low_latency_toggle() {
+    let state = Arc::new(AppState::with_token(TOKEN.to_string()));
+    let addr = spawn_server(Arc::clone(&state)).await;
+
+    let (status, _head, body) = http_post(addr, "/api/settings", r#"{"low_latency": true}"#).await;
+    assert_eq!(status, 200);
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["settings"]["low_latency"], true);
+    assert!(state.low_latency.load(Ordering::Relaxed));
+
+    // Reset to the default so other tests are unaffected.
+    let (status, _head, _body) = http_post(addr, "/api/settings", r#"{"low_latency": false}"#).await;
+    assert_eq!(status, 200);
+    assert!(!state.low_latency.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn api_disconnect_ends_active_session() {
+    let state = Arc::new(AppState::with_token(TOKEN.to_string()));
+    let addr = spawn_server(Arc::clone(&state)).await;
+    let (mut ws, _resp) = tokio_tungstenite::connect_async(ws_url(addr, Some(TOKEN)))
+        .await
+        .unwrap();
+
+    // Consume hello; the control channel is set up before it is sent.
+    let hello = next_text(&mut ws).await;
+    assert_eq!(hello["type"], "hello");
+
+    // Simulate an active receiver session.
+    *state.active_session.lock().unwrap() = Some(1);
+
+    let (status, _head, body) = http_post(addr, "/api/disconnect", "{}").await;
+    assert_eq!(status, 200);
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["ok"], true);
+
+    // The disconnect control message makes the socket loop break and tear the
+    // session down; wait for the session guard to be released.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if state.active_session.lock().unwrap().is_none() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "active_session was not released after /api/disconnect"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The control channel must be cleared on teardown.
+    assert!(state.control_tx.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn api_volume_forwards_to_socket() {
+    let state = Arc::new(AppState::with_token(TOKEN.to_string()));
+    let addr = spawn_server(Arc::clone(&state)).await;
+    let (mut ws, _resp) = tokio_tungstenite::connect_async(ws_url(addr, Some(TOKEN)))
+        .await
+        .unwrap();
+
+    // Consume hello; the control channel is set up before it is sent.
+    let hello = next_text(&mut ws).await;
+    assert_eq!(hello["type"], "hello");
+
+    let (status, _head, body) = http_post(addr, "/api/volume", r#"{"volume": 0.5}"#).await;
+    assert_eq!(status, 200);
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["ok"], true);
+
+    let msg = tokio::time::timeout(Duration::from_secs(5), next_text(&mut ws))
+        .await
+        .expect("timed out waiting for volume message");
+    assert_eq!(msg["type"], "volume");
+    assert_eq!(msg["value"], 0.5);
+}
+
+#[tokio::test]
+async fn api_volume_rejects_out_of_range() {
+    let state = Arc::new(AppState::with_token(TOKEN.to_string()));
+    let addr = spawn_server(Arc::clone(&state)).await;
+
+    let (status, _head, _body) = http_post(addr, "/api/volume", r#"{"volume": 1.5}"#).await;
+    assert_eq!(status, 400);
+    let (status, _head, _body) = http_post(addr, "/api/volume", r#"{"volume": -0.1}"#).await;
+    assert_eq!(status, 400);
+}
+
+#[tokio::test]
+async fn identify_and_latency_reported_in_status() {
+    let state = Arc::new(AppState::with_token(TOKEN.to_string()));
+    let addr = spawn_server(Arc::clone(&state)).await;
+    let (mut ws, _resp) = tokio_tungstenite::connect_async(ws_url(addr, Some(TOKEN)))
+        .await
+        .unwrap();
+
+    // Consume hello.
+    let hello = next_text(&mut ws).await;
+    assert_eq!(hello["type"], "hello");
+
+    ws.send(WsMessage::Text(r#"{"type":"identify","device":"iPhone"}"#.into()))
+        .await
+        .unwrap();
+    ws.send(WsMessage::Text(r#"{"type":"latency","ms":42}"#.into()))
+        .await
+        .unwrap();
+
+    // Poll /api/status until the server has processed both messages.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut status = None;
+    while tokio::time::Instant::now() < deadline {
+        let (status_code, _head, body) = http_get(addr, "/api/status").await;
+        assert_eq!(status_code, 200);
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if json["connected"]["device"] == "iPhone" {
+            status = Some(json);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let status = status.expect("connected device was not reported in /api/status");
+    assert_eq!(status["connected"]["device"], "iPhone");
+    assert_eq!(status["connected"]["latency_ms"], 42);
 }
 
 #[test]

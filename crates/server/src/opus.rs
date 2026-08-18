@@ -25,6 +25,24 @@ impl OpusEncoder {
     pub fn encode(&mut self, pcm: &[f32], out: &mut [u8]) -> Result<usize> {
         Ok(self.enc.encode_float(pcm, out)?)
     }
+
+    /// Reconfigure the encoder for the given mode. Stable: 128 kbps,
+    /// complexity 10, inband FEC on, 10% packet loss. Low-latency: 96 kbps,
+    /// complexity 5, inband FEC off, no packet-loss compensation.
+    pub fn set_mode(&mut self, low_latency: bool) -> Result<()> {
+        if low_latency {
+            self.enc.set_bitrate(opus::Bitrate::Bits(96_000))?;
+            self.enc.set_complexity(5)?;
+            self.enc.set_inband_fec(false)?;
+            self.enc.set_packet_loss_perc(0)?;
+        } else {
+            self.enc.set_bitrate(opus::Bitrate::Bits(128_000))?;
+            self.enc.set_complexity(10)?;
+            self.enc.set_inband_fec(true)?;
+            self.enc.set_packet_loss_perc(10)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

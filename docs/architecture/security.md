@@ -60,6 +60,10 @@ the host).
   (`networking.md`). The **QR endpoint is loopback-only**: `GET /qr` answers only connections whose
   peer address is loopback (`127.0.0.1` / `::1`) and returns 403 otherwise, so the token is never
   handed out to other LAN devices over plain HTTP.
+- The **control API is loopback-only** (Phase 5): `/api/status`, `/api/settings`, `/api/disconnect`,
+  and `/api/volume` answer only loopback peers (403 otherwise), so no LAN device can read the token,
+  change settings, or disconnect a session. `/api/state` is the single public endpoint and deliberately
+  omits the token, pairing URL, and settings.
 - Firewall: inbound TCP+UDP allowed only for the app's program path, scoped to the **private profile**
   (`networking.md`). Public/guest profiles stay blocked by default.
 
@@ -78,7 +82,8 @@ the host).
   home, no usage stats, no update pings, no analytics.
 - **Audio stays on the LAN (privacy statement):** captured system audio is encoded and sent only to
   the connected receiver. It is never written to disk, never uploaded, and never exposed to a third
-  party. This is stated in the README and on the desktop UI ("Audio never leaves your network").
+  party. A user-facing privacy statement ("audio never leaves your network") is planned for the README
+  and desktop UI (roadmap).
 - Session data (SDP, ICE) lives in memory only, is scoped to the session, and is dropped on
   disconnect. The pairing token also lives in memory only and is regenerated on every server start.
 

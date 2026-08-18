@@ -1,0 +1,206 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ------------------------------------------------------------------ */
+/*  Tokens                                                            */
+/* ------------------------------------------------------------------ */
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+}
+
+/* Light — intentionally designed, not an inversion of dark */
+:root {
+  --canvas: #ffffff;
+  --panel: #fafafa;
+  --line: #eaeaea;
+  --line-strong: #d4d4d4;
+  --ink: #111111;
+  --sub: #666666;
+  --dim: #999999;
+  --accent: #b45309;
+  --overlay: rgba(17, 17, 17, 0.35);
+  --shadow-float: 0 1px 2px rgba(17, 17, 17, 0.06), 0 8px 24px rgba(17, 17, 17, 0.12);
+  color-scheme: light;
+}
+
+/* Dark */
+.dark {
+  --canvas: #090909;
+  --panel: #0d0d0d;
+  --line: #1f1f1f;
+  --line-strong: #2c2c2c;
+  --ink: #f5f5f5;
+  --sub: #a1a1a1;
+  --dim: #666666;
+  --accent: #d97706;
+  --overlay: rgba(0, 0, 0, 0.6);
+  --shadow-float: 0 1px 2px rgba(0, 0, 0, 0.4), 0 12px 32px rgba(0, 0, 0, 0.5);
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-canvas: var(--canvas);
+  --color-panel: var(--panel);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-ink: var(--ink);
+  --color-sub: var(--sub);
+  --color-dim: var(--dim);
+  --color-accent: var(--accent);
+  --shadow-float: var(--shadow-float);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Base                                                              */
+/* ------------------------------------------------------------------ */
+
+@layer base {
+  html,
+  body {
+    height: 100%;
+  }
+
+  body {
+    background: var(--canvas);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    -webkit-tap-highlight-color: transparent;
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background: var(--ink);
+    color: var(--canvas);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--ink);
+    outline-offset: 2px;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Motion                                                            */
+/* ------------------------------------------------------------------ */
+
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes fade-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+@keyframes pop-in {
+  from { opacity: 0; transform: translateY(6px) scale(0.985); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes pop-out {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateY(6px) scale(0.985); }
+}
+@keyframes rise-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes dot-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.3; }
+}
+@keyframes dot-pulse-slow {
+  0%, 100% { opacity: 0.85; }
+  50% { opacity: 0.25; }
+}
+
+.anim-fade-in { animation: fade-in 200ms ease-out both; }
+.anim-fade-out { animation: fade-out 160ms ease-in both; }
+.anim-pop-in { animation: pop-in 240ms cubic-bezier(0.16, 1, 0.3, 1) both; }
+.anim-pop-out { animation: pop-out 160ms ease-in both; }
+.anim-rise { animation: rise-in 220ms ease-out both; }
+.dot-pulse { animation: dot-pulse 1.5s ease-in-out infinite; }
+.dot-pulse-slow { animation: dot-pulse-slow 2.4s ease-in-out infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  .dot-pulse,
+  .dot-pulse-slow { animation: none; }
+  .anim-pop-in { animation-name: fade-in; }
+  .anim-pop-out { animation-name: fade-out; }
+  .anim-rise { animation: none; }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.1s !important;
+    transition-delay: 0s !important;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Range slider (shared by desktop + receiver)                       */
+/* ------------------------------------------------------------------ */
+
+input[type="range"].slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 24px;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+}
+input[type="range"].slider:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+input[type="range"].slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(
+    to right,
+    var(--ink) var(--fill, 0%),
+    var(--line-strong) var(--fill, 0%)
+  );
+}
+input[type="range"].slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: var(--slider-thumb, 14px);
+  height: var(--slider-thumb, 14px);
+  margin-top: calc((var(--slider-thumb, 14px) - 4px) / -2);
+  border: none;
+  border-radius: 50%;
+  background: var(--ink);
+  transition: transform 100ms ease-out;
+}
+input[type="range"].slider:active::-webkit-slider-thumb {
+  transform: scale(1.15);
+}
+input[type="range"].slider::-moz-range-track {
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(
+    to right,
+    var(--ink) var(--fill, 0%),
+    var(--line-strong) var(--fill, 0%)
+  );
+}
+input[type="range"].slider::-moz-range-thumb {
+  width: var(--slider-thumb, 14px);
+  height: var(--slider-thumb, 14px);
+  border: none;
+  border-radius: 50%;
+  background: var(--ink);
+  transition: transform 100ms ease-out;
+}
+input[type="range"].slider:active::-moz-range-thumb {
+  transform: scale(1.15);
+}

@@ -22,15 +22,16 @@
 //! `Vec<f32>` and `try_send`s it into a bounded `tokio::sync::mpsc` channel;
 //! on a full channel the chunk is dropped and a counter is incremented. The
 //! encode task drains the channel, buffers two 10 ms chunks into one 20 ms
-//! stereo frame, encodes it with Opus (48 kHz, 128 kbps, inband FEC), and
-//! writes the encoded frame to the active `TrackLocalStaticSample`, which
-//! packetizes it into RTP.
+//! stereo frame (stable mode) or encodes each 10 ms chunk as a 10 ms frame
+//! (low-latency mode), encodes it with Opus (48 kHz, 128 kbps stable / 96 kbps
+//! low-latency, inband FEC in stable mode), and writes the encoded frame to
+//! the active `TrackLocalStaticSample`, which packetizes it into RTP.
 
 mod opus;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -38,11 +39,12 @@ use anyhow::{anyhow, Context, Result};
 use audiobridge_audio::capture::compute_rms;
 use audiobridge_audio::CaptureStats;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Query, State};
+use axum::extract::{ConnectInfo, Json, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use axum::Router;
+use tower_http::services::{ServeDir, ServeFile};
 use bytes::Bytes;
 use rand::Rng;
 use subtle::ConstantTimeEq;
@@ -97,6 +99,22 @@ pub struct AppState {
     pub active_track: Arc<Mutex<Option<ActiveTrack>>>,
     /// Session guard: at most one active receiver at a time.
     pub active_session: Arc<Mutex<Option<u64>>>,
+    /// Name of the connected receiver device, reported via the `identify`
+    /// WebSocket message. Exposed through `/api/status`.
+    pub connected_device: Arc<Mutex<Option<String>>>,
+    /// Round-trip latency of the connected receiver in milliseconds, reported
+    /// via the `latency` WebSocket message. Exposed through `/api/status`.
+    pub connected_latency: Arc<Mutex<Option<u32>>>,
+    /// Low-latency mode flag: 10 ms frames at 96 kbps instead of 20 ms frames
+    /// at 128 kbps. Toggled by `POST /api/settings`; the encode task reacts.
+    pub low_latency: Arc<AtomicBool>,
+    /// Sender half of the control channel to the active receiver socket. Set
+    /// when a session is acquired (after token validation), cleared on
+    /// teardown. `/api/volume` and `/api/disconnect` push messages through it.
+    pub control_tx: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<serde_json::Value>>>>,
+    /// Whether the server should start with Windows (HKCU Run key). Read from
+    /// the registry at construction; updated by `POST /api/settings`.
+    pub launch_at_startup: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -135,8 +153,71 @@ impl AppState {
             chunk_frames: AtomicU32::new(480),
             active_track: Arc::new(Mutex::new(None)),
             active_session: Arc::new(Mutex::new(None)),
+            connected_device: Arc::new(Mutex::new(None)),
+            connected_latency: Arc::new(Mutex::new(None)),
+            low_latency: Arc::new(AtomicBool::new(false)),
+            control_tx: Arc::new(Mutex::new(None)),
+            launch_at_startup: Arc::new(AtomicBool::new(read_launch_at_startup())),
         }
     }
+}
+
+/// Read the "AudioBridge" value from the HKCU Run key. On non-Windows or on
+/// any read failure, default to `false` with a warning.
+fn read_launch_at_startup() -> bool {
+    #[cfg(windows)]
+    {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        match hkcu.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run") {
+            Ok(key) => match key.get_value::<String, _>("AudioBridge") {
+                Ok(_) => true,
+                Err(e) => {
+                    tracing::warn!(error = %e, "no AudioBridge Run key; launch_at_startup=false");
+                    false
+                }
+            },
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "could not open Run registry key; launch_at_startup=false"
+                );
+                false
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        tracing::warn!("launch_at_startup is only supported on Windows; defaulting to false");
+        false
+    }
+}
+
+/// Write or remove the "AudioBridge" value in the HKCU Run key so the server
+/// starts with Windows. Only supported on Windows.
+#[cfg(windows)]
+fn set_launch_at_startup(enabled: bool) -> Result<()> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (key, _disposition) = hkcu.create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")?;
+    if enabled {
+        let exe = std::env::current_exe()?;
+        key.set_value("AudioBridge", &exe.to_string_lossy().to_string())?;
+    } else {
+        match key.delete_value("AudioBridge") {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn set_launch_at_startup(_enabled: bool) -> Result<()> {
+    anyhow::bail!("launch_at_startup is only supported on Windows")
 }
 
 impl Default for AppState {
@@ -145,18 +226,207 @@ impl Default for AppState {
     }
 }
 
-/// Build the axum router: `GET /` serves the receiver page, `GET /qr` serves
-/// the pairing QR code, `GET /ws` is the WebRTC signaling channel.
+/// Build the axum router: static files from `web/out` (the Next.js export),
+/// `GET /qr` serves the pairing QR code, `GET /ws` is the WebRTC signaling
+/// channel, and `/api/*` is the loopback-only control API.
 pub fn build_router(state: Arc<AppState>) -> Router {
+    // The Next.js static export lives at the workspace root under web/out.
+    // If it has not been built yet, requests fall through to a 404.
+    let web_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/out");
+    let index_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/out/index.html");
     Router::new()
-        .route("/", get(index))
         .route("/qr", get(qr_handler))
         .route("/ws", get(ws_handler))
+        .route("/api/status", get(api_status))
+        .route("/api/state", get(api_state))
+        .route("/api/settings", post(api_settings))
+        .route("/api/disconnect", post(api_disconnect))
+        .route("/api/volume", post(api_volume))
+        .fallback_service(ServeDir::new(web_dir).fallback(ServeFile::new(index_path)))
         .with_state(state)
 }
 
-async fn index() -> Html<&'static str> {
-    Html(include_str!("index.html"))
+/// Reject non-loopback callers: the token and control endpoints must not be
+/// reachable from other LAN devices over plain HTTP. Returns the 403 response
+/// to send, or `None` when the caller is allowed.
+fn loopback_or_forbidden(addr: &SocketAddr) -> Option<Response> {
+    if is_loopback(&addr.ip()) {
+        None
+    } else {
+        Some(StatusCode::FORBIDDEN.into_response())
+    }
+}
+
+/// `GET /api/status` — full server status including the pairing token.
+/// Loopback-only.
+async fn api_status(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Some(resp) = loopback_or_forbidden(&addr) {
+        return resp;
+    }
+    Json(status_json(&state)).into_response()
+}
+
+/// `GET /api/state` — public status without the token, pairing URL, or
+/// settings. Safe to poll from the receiver page.
+async fn api_state(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "running": true,
+        "connected": connected_json(&state),
+        "audio": audio_json(&state),
+        "stats": stats_json(&state),
+    }))
+}
+
+/// `POST /api/settings` — toggle low-latency mode and/or launch-at-startup.
+/// Loopback-only.
+async fn api_settings(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    if let Some(resp) = loopback_or_forbidden(&addr) {
+        return resp;
+    }
+    if let Some(low_latency) = body.get("low_latency").and_then(|v| v.as_bool()) {
+        state.low_latency.store(low_latency, Ordering::Relaxed);
+    }
+    if let Some(launch_at_startup) = body.get("launch_at_startup").and_then(|v| v.as_bool()) {
+        match set_launch_at_startup(launch_at_startup) {
+            Ok(()) => state
+                .launch_at_startup
+                .store(launch_at_startup, Ordering::Relaxed),
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to update Run registry key");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    Json(serde_json::json!({
+        "ok": true,
+        "settings": settings_json(&state),
+    }))
+    .into_response()
+}
+
+/// `POST /api/disconnect` — tell the active receiver to tear down. Loopback-only.
+async fn api_disconnect(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Some(resp) = loopback_or_forbidden(&addr) {
+        return resp;
+    }
+    if let Some(tx) = state.control_tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = tx.send(serde_json::json!({ "type": "disconnect" }));
+    }
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+/// `POST /api/volume` — forward a volume level (0.0..=1.0) to the active
+/// receiver. Loopback-only.
+async fn api_volume(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    if let Some(resp) = loopback_or_forbidden(&addr) {
+        return resp;
+    }
+    let Some(volume) = body.get("volume").and_then(|v| v.as_f64()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "missing or invalid volume" })),
+        )
+            .into_response();
+    };
+    if !(0.0..=1.0).contains(&volume) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "volume must be between 0.0 and 1.0" })),
+        )
+            .into_response();
+    }
+    if let Some(tx) = state.control_tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = tx.send(serde_json::json!({ "type": "volume", "value": volume }));
+    }
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+/// The `audio` object shared by `/api/status` and `/api/state`.
+fn audio_json(state: &AppState) -> serde_json::Value {
+    let low_latency = state.low_latency.load(Ordering::Relaxed);
+    serde_json::json!({
+        "sample_rate": state.sample_rate.load(Ordering::Relaxed),
+        "channels": state.channels.load(Ordering::Relaxed),
+        "chunk_frames": state.chunk_frames.load(Ordering::Relaxed),
+        "codec": "Opus",
+        "bitrate": if low_latency { 96000 } else { 128000 },
+        "mode": if low_latency { "low_latency" } else { "stable" },
+    })
+}
+
+/// The `stats` object shared by `/api/status` and `/api/state`.
+fn stats_json(state: &AppState) -> serde_json::Value {
+    let stats = state.stats.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    serde_json::json!({
+        "frames": stats.frames,
+        "rms": stats.recent_rms,
+        "peak": stats.peak_rms,
+        "dropouts": stats.dropouts,
+        "dropped": state.dropped.load(Ordering::Relaxed),
+    })
+}
+
+/// The `connected` object, or `null` when no receiver has identified itself.
+fn connected_json(state: &AppState) -> Option<serde_json::Value> {
+    let device = state
+        .connected_device
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let latency = *state
+        .connected_latency
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match (device, latency) {
+        (Some(device), Some(latency)) => Some(serde_json::json!({
+            "device": device,
+            "latency_ms": latency,
+        })),
+        _ => None,
+    }
+}
+
+/// The `settings` object (token-free) used by `/api/status` and
+/// `/api/settings` responses.
+fn settings_json(state: &AppState) -> serde_json::Value {
+    serde_json::json!({
+        "low_latency": state.low_latency.load(Ordering::Relaxed),
+        "launch_at_startup": state.launch_at_startup.load(Ordering::Relaxed),
+    })
+}
+
+/// The full `/api/status` payload, including the pairing token.
+fn status_json(state: &AppState) -> serde_json::Value {
+    serde_json::json!({
+        "running": true,
+        "ready": true,
+        "lan_ip": state.lan_ip,
+        "port": state.port,
+        "token": state.pairing_token,
+        "pairing_url": pairing_url(&state.lan_ip, state.port, &state.pairing_token),
+        "audio": audio_json(state),
+        "stats": stats_json(state),
+        "connected": connected_json(state),
+        "settings": settings_json(state),
+    })
 }
 
 /// Serve an SVG QR code encoding the pairing URL. Loopback-only: the token
@@ -321,12 +591,22 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, token: Optio
         return;
     }
 
+    // The control channel lets the loopback HTTP API (`/api/volume`,
+    // `/api/disconnect`) push messages to this socket. The sender lives in
+    // `state.control_tx` and is cleared on teardown.
+    let (control_tx, mut control_rx) =
+        tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    *state.control_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(control_tx);
+
+    let low_latency = state.low_latency.load(Ordering::Relaxed);
     let hello = serde_json::json!({
         "type": "hello",
         "sample_rate": state.sample_rate.load(Ordering::Relaxed),
         "channels": state.channels.load(Ordering::Relaxed),
         "chunk_frames": state.chunk_frames.load(Ordering::Relaxed),
         "buffer_ms": 10,
+        "ptime": if low_latency { 10 } else { 20 },
+        "mode": if low_latency { "low_latency" } else { "stable" },
     });
     if socket.send(Message::Text(hello.to_string().into())).await.is_err() {
         return;
@@ -387,6 +667,22 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, token: Optio
                                         }
                                     }
                                 }
+                                Some("identify") => {
+                                    if let Some(device) = value.get("device").and_then(|d| d.as_str()) {
+                                        *state
+                                            .connected_device
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) = Some(device.to_owned());
+                                    }
+                                }
+                                Some("latency") => {
+                                    if let Some(ms) = value.get("ms").and_then(|m| m.as_u64()) {
+                                        *state
+                                            .connected_latency
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) = Some(ms as u32);
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -394,6 +690,21 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, token: Optio
                     Some(Ok(Message::Close(_))) => break,
                     Some(Err(_)) => break,
                     _ => {}
+                }
+            }
+            control = control_rx.recv() => {
+                match control {
+                    Some(msg) => {
+                        // A disconnect control message tears the session down;
+                        // anything else (e.g. volume) is forwarded to the socket.
+                        if msg.get("type").and_then(|t| t.as_str()) == Some("disconnect") {
+                            break;
+                        }
+                        if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
                 }
             }
             outgoing = msg_rx.recv() => {
@@ -415,12 +726,22 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, token: Optio
         }
     }
 
-    // Teardown: close the peer and release the session.
+    // Teardown: close the peer, release the session, and clear the control
+    // channel and connected-device state.
     if let Some(pc) = peer.take() {
         let _ = pc.close().await;
     }
     clear_active_track(&state);
     release_session(&state);
+    *state.control_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *state
+        .connected_device
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    *state
+        .connected_latency
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
     tracing::debug!("websocket client disconnected");
 }
 
@@ -708,10 +1029,13 @@ fn build_capture_stream(
     Ok(stream)
 }
 
-/// Drain the chunk channel, buffer two 10 ms chunks into one 20 ms stereo
-/// frame, encode it with Opus, and write it to the active track. If the
-/// channel is empty for more than a second (WASAPI delivers nothing during
-/// silence), the partial-frame buffer is reset.
+/// Drain the chunk channel and encode Opus frames into the active track. In
+/// stable mode two 10 ms chunks are buffered into one 20 ms frame; in
+/// low-latency mode each 10 ms chunk is encoded as its own 10 ms frame. The
+/// mode is read from `state.low_latency` every loop iteration; on a change the
+/// encoder is reconfigured and any partial frame is dropped. If the channel is
+/// empty for more than a second (WASAPI delivers nothing during silence), the
+/// partial-frame buffer is reset.
 async fn encode_task(mut rx: tokio::sync::mpsc::Receiver<Vec<f32>>, state: Arc<AppState>) {
     let sample_rate = state.sample_rate.load(Ordering::Relaxed);
     if sample_rate != 48_000 {
@@ -727,18 +1051,40 @@ async fn encode_task(mut rx: tokio::sync::mpsc::Receiver<Vec<f32>>, state: Arc<A
     };
 
     // One 20 ms frame at 48 kHz stereo: 960 samples per channel, interleaved.
-    const FRAME_SAMPLES: usize = 960 * 2;
-    let mut pending: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES);
+    const STABLE_FRAME_SAMPLES: usize = 960 * 2;
+    // One 10 ms frame at 48 kHz stereo: 480 samples per channel, interleaved.
+    const LOW_LATENCY_FRAME_SAMPLES: usize = 480 * 2;
+    let mut pending: Vec<f32> = Vec::with_capacity(STABLE_FRAME_SAMPLES);
     let mut out = vec![0u8; 4000];
+    // The encoder starts in stable mode (see `OpusEncoder::new`).
+    let mut low_latency_mode = false;
 
     loop {
+        let low_latency = state.low_latency.load(Ordering::Relaxed);
+        let frame_samples = if low_latency {
+            LOW_LATENCY_FRAME_SAMPLES
+        } else {
+            STABLE_FRAME_SAMPLES
+        };
+        let duration_ms = if low_latency { 10 } else { 20 };
+
+        // React to a mode change: reconfigure the encoder and drop any partial
+        // frame buffered under the previous mode.
+        if low_latency != low_latency_mode {
+            low_latency_mode = low_latency;
+            if let Err(e) = enc.set_mode(low_latency) {
+                tracing::warn!(error = %e, "failed to reconfigure opus encoder");
+            }
+            pending.clear();
+        }
+
         tokio::select! {
             chunk = rx.recv() => {
                 match chunk {
                     Some(chunk) => {
                         pending.extend_from_slice(&chunk);
-                        if pending.len() >= FRAME_SAMPLES {
-                            let frame: Vec<f32> = pending.drain(..FRAME_SAMPLES).collect();
+                        if pending.len() >= frame_samples {
+                            let frame: Vec<f32> = pending.drain(..frame_samples).collect();
                             match enc.encode(&frame, &mut out) {
                                 Ok(n) => {
                                     let data = Bytes::copy_from_slice(&out[..n]);
@@ -750,7 +1096,7 @@ async fn encode_task(mut rx: tokio::sync::mpsc::Receiver<Vec<f32>>, state: Arc<A
                                     if let Some(active) = active {
                                         let sample = Sample {
                                             data,
-                                            duration: Duration::from_millis(20),
+                                            duration: Duration::from_millis(duration_ms),
                                             ..Sample::default()
                                         };
                                         if let Err(e) = active

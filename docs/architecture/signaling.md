@@ -24,27 +24,27 @@ All messages are JSON objects with a `type` field. Errors carry a `message` stri
 
 | type | purpose | payload |
 |---|---|---|
-| `hello` | identify on connect | `deviceInfo` (`ua`, `platform`, optional `screenSize`) for diagnostics and offer-direction choice. The pairing token no longer travels here - it is in the URL query (`?token=`). |
 | `offer` | client-initiated SDP offer | `sdp` |
-| `answer` | answer to a server-initiated offer | `sdp` |
 | `ice` | ICE candidate | `candidate` |
-| `state` | client-side status | `state` in `playing` / `stopped` / `error` (with `message`) |
-| `bye` | graceful disconnect | - |
+| `identify` | announce the receiver device name | `device` (e.g. "iPhone", "Windows") |
+| `latency` | report measured end-to-end latency | `ms` (from receiver `getStats`, ~1 s cadence) |
 
 ### Server to client
 
 | type | purpose | payload |
 |---|---|---|
-| `welcome` | session established | `token` (echoed), `pcName`, `state`, `addresses` (current URLs, for users who arrived via a stale link) |
-| `offer` | server-initiated offer (PC-as-offerer) | `sdp` |
+| `hello` | session established | `ptime` (20 stable / 10 low-latency), `mode` (`stable` / `low_latency`), `buffer_ms` |
 | `answer` | answer to a client offer | `sdp` |
 | `ice` | ICE candidate | `candidate` |
 | `state` | server-side status | `state` in `playing` / `stopped` / `error` + `message` |
+| `stats` | periodic capture stats | capture counters (frames, rms, peak, dropouts, dropped) |
 | `error` | protocol or session error | `message` (human-readable), optional stable `code` |
+| `volume` | desktop-initiated volume change | `value` (0..1) |
+| `disconnect` | desktop-initiated disconnect | - |
 
-Implemented today: the client sends `offer` and `ice`; the server sends `hello`, `answer`, `ice`,
-`state`, `stats`, and `error`. `welcome`, `bye`, server-initiated `offer`, and client `state` are
-**Not yet tested** (future phases).
+Implemented today: the client sends `offer`, `ice`, `identify`, and `latency`; the server sends
+`hello`, `answer`, `ice`, `state`, `stats`, `error`, `volume`, and `disconnect`. `welcome`, `bye`,
+server-initiated `offer`, and client `state` are **Not yet tested** (future phases).
 
 `welcome` carries the **PC name** so the phone can confirm it is talking to the right machine; the
 receiver page shows it under the Connect button (the ADR-003 consequence: graceful "wrong/stale URL"
@@ -117,9 +117,10 @@ close code instead of an `error` message.
 | close code | meaning | guidance shown |
 |---|---|---|
 | 4001 | token missing from `?token=` | "This page needs a pairing token. Scan the QR code in AudioBridge or open the full URL it shows." |
-| 4002 | token wrong | "Pairing failed: invalid pairing token" |
+| 4002 | token wrong | "Pairing failed" with detail "wrong token" |
 
-The receiver page shows `Pairing failed: <reason>` for these codes and does not auto-retry.
+The receiver page shows `Pairing failed: <reason>` for these codes and does not auto-retry; the user
+can tap Try again.
 
 Errors after pairing are JSON with `type: "error"`, a human-readable `message`, and an optional
 stable `code` for programmatic handling. Non-exhaustive taxonomy:

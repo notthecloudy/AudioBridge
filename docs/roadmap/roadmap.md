@@ -147,16 +147,23 @@ Status: **Tested** (Phase 6). Results and decisions in `../testing/reliability-m
 
 ## Phase 7 - Packaging
 
-Status: Not started.
+Status: Complete (embedded UI, firewall rule, installer script, README, WebView2 shell; installer
+install/uninstall cycle verified end-to-end on this machine).
 
 **Scope**
-- Single-exe distribution with embedded static assets (already the runtime shape; formalize the build).
-- NSIS installer (or equivalent): install, shortcuts, uninstall.
-- Firewall rule via `netsh advfirewall` scoped to the program path + private profile (installer
-  and/or first-run elevated step; `../architecture/networking.md`,
-  `../architecture/security.md`).
+- Single-exe distribution with embedded static assets: `web/out` is embedded into the binary via
+  rust-embed (debug-embed + mime-guess); `crates/server/build.rs` builds the UI on demand
+  (`npm ci && npm run build`) from a fresh clone; `AUDIOBRIDGE_DEV=1` serves from disk for UI
+  development.
+- Installer: `scripts/install.ps1` (per-user PowerShell installer, no admin except the firewall UAC
+  prompt): copies the exe to `%LOCALAPPDATA%\AudioBridge`, adds the firewall rule, creates a Start
+  Menu shortcut, writes a self-contained `uninstall.ps1` and a per-user registry uninstall entry.
+- Firewall rule via `netsh advfirewall` scoped to the program path + private profile: added
+  automatically at first run (self-elevated UAC prompt) and via `--install-firewall` /
+  `--remove-firewall` flags (`../architecture/networking.md`, `../architecture/security.md`).
 - README/user guide: privacy statement ("audio never leaves your network"), firewall note, and
   troubleshooting (phone on the wrong network, firewall-block detection).
+- WebView2 shell: `--ui` flag opens the desktop UI in a native window (wry) instead of a browser tab.
 
 **Exit criteria**
 - Clean-machine install -> launch -> scan -> stream works without manual firewall steps.

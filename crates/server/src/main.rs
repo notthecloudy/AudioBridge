@@ -1,6 +1,17 @@
 //! AudioBridge WebSocket streaming server binary.
 //!
-//! Usage: `audiobridge-server [--port N]` (default port 8765).
+//! Usage: `audiobridge-server [--port N] [--ui]` (default port 8765).
+//!
+//! Firewall flags:
+//!   `--install-firewall`  add the inbound allow rule (UAC prompt), then exit
+//!   `--remove-firewall`   remove the rule (UAC prompt), then exit
+//!
+//! UI flag:
+//!   `--ui`  open the desktop UI in a native WebView2 window (wry) instead of
+//!           a browser tab; the window closes the app
+//!
+//! On normal startup the server checks for the rule and adds it if missing
+//! (best-effort; one UAC prompt on first run).
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -16,6 +27,24 @@ fn main() -> ExitCode {
         )
         .init();
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--install-firewall") {
+        let ok = audiobridge_server::firewall::install_rule();
+        println!(
+            "firewall rule install: {}",
+            if ok { "ok" } else { "failed" }
+        );
+        return if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
+    if args.iter().any(|a| a == "--remove-firewall") {
+        let ok = audiobridge_server::firewall::remove_rule();
+        println!(
+            "firewall rule removal: {}",
+            if ok { "ok" } else { "failed" }
+        );
+        return if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
+
     let port = parse_port();
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
 
@@ -24,18 +53,120 @@ fn main() -> ExitCode {
     let state = Arc::new(state);
     print_urls(&state);
 
+    ensure_firewall_rule();
+
+    let ui = args.iter().any(|a| a == "--ui");
+
     match tokio::runtime::Runtime::new() {
-        Ok(rt) => match rt.block_on(run(state, addr)) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("error: {e:#}");
-                ExitCode::FAILURE
+        Ok(rt) => {
+            if ui {
+                run_ui(rt, state, addr)
+            } else {
+                match rt.block_on(run(state, addr)) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("error: {e:#}");
+                        ExitCode::FAILURE
+                    }
+                }
             }
-        },
+        }
         Err(e) => {
             eprintln!("error: failed to start tokio runtime: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Run the server on a background thread and open the desktop UI in a native
+/// WebView2 window on the main thread (wry). The tao/wry event loop must run
+/// on the main thread, so the tokio runtime is driven on a background thread.
+/// Closing the window exits the event loop, main returns, and the process
+/// ends (which stops the server).
+#[cfg(windows)]
+fn run_ui(rt: tokio::runtime::Runtime, state: Arc<AppState>, addr: SocketAddr) -> ExitCode {
+    std::thread::spawn(move || {
+        if let Err(e) = rt.block_on(run(state, addr)) {
+            eprintln!("error: {e:#}");
+            std::process::exit(1);
+        }
+    });
+
+    use tao::{
+        dpi::LogicalSize,
+        event::{Event, WindowEvent},
+        event_loop::{ControlFlow, EventLoop},
+        window::WindowBuilder,
+    };
+    use wry::WebViewBuilder;
+
+    let event_loop = EventLoop::new();
+    let window = WindowBuilder::new()
+        .with_title("AudioBridge")
+        .with_inner_size(LogicalSize::new(1100.0, 720.0))
+        .with_resizable(true)
+        .build(&event_loop)
+        .expect("failed to create window");
+
+    // Loopback so the UI renders the desktop dashboard view.
+    let url = format!("http://127.0.0.1:{}/", addr.port());
+    // Keep the webview alive for the lifetime of the window (avoids a
+    // Windows double-free when the host window is destroyed first).
+    let _webview = WebViewBuilder::new()
+        .with_url(url)
+        .with_background_color((9, 9, 9, 255))
+        .with_new_window_req_handler(|_url, _features| wry::NewWindowResponse::Allow)
+        .build(&window)
+        .expect("failed to create webview (WebView2 runtime required)");
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        if let Event::WindowEvent {
+            event: WindowEvent::CloseRequested,
+            ..
+        } = event
+        {
+            *control_flow = ControlFlow::Exit;
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn run_ui(_rt: tokio::runtime::Runtime, _state: Arc<AppState>, _addr: SocketAddr) -> ExitCode {
+    eprintln!("error: --ui is only supported on Windows");
+    ExitCode::FAILURE
+}
+
+/// Best-effort first-run firewall setup: if the inbound allow rule is missing,
+/// add it (this triggers one UAC prompt). Never blocks startup; failures are
+/// logged with a hint to run `--install-firewall` manually. Only runs from
+/// `main()` — never from library code or tests.
+///
+/// Setting `AUDIOBRIDGE_SKIP_FIREWALL` (any value) skips the check and install
+/// entirely — a test/dev escape hatch so automated runs never trigger a UAC
+/// prompt. Normal startup behavior is unchanged.
+fn ensure_firewall_rule() {
+    if std::env::var_os("AUDIOBRIDGE_SKIP_FIREWALL").is_some() {
+        tracing::debug!("AUDIOBRIDGE_SKIP_FIREWALL set; skipping firewall rule check");
+        return;
+    }
+    #[cfg(windows)]
+    {
+        if audiobridge_server::firewall::rule_exists() {
+            return;
+        }
+        tracing::warn!("Firewall rule missing — adding (UAC prompt may appear)");
+        if audiobridge_server::firewall::install_rule() {
+            tracing::info!("firewall rule installed");
+        } else {
+            tracing::warn!(
+                "failed to install firewall rule; run `audiobridge-server --install-firewall` manually"
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        // No firewall rule management outside Windows.
     }
 }
 
@@ -44,7 +175,10 @@ fn print_usage() {
         "usage: audiobridge-server [--port N]
 
 options:
-  --port N    listen port (default 8765)"
+  --port N             listen port (default 8765)
+  --ui                 open the desktop UI in a native window (WebView2), then exit when it closes
+  --install-firewall   add the inbound allow firewall rule (UAC prompt), then exit
+  --remove-firewall    remove the firewall rule (UAC prompt), then exit"
     );
 }
 
@@ -64,6 +198,9 @@ fn parse_port() -> u16 {
                         std::process::exit(2);
                     }
                 }
+            }
+            "--ui" => {
+                // Handled in main(); nothing to do here.
             }
             other => {
                 eprintln!("error: unexpected argument `{other}`");

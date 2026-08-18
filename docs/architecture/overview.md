@@ -1,7 +1,8 @@
 # Architecture Overview
 
-Status: **Tested** through Phase 5 (capture, WebRTC streaming, pairing/QR, JSON control API, and the
-Next.js web UI); remaining items (embedded UI, installer, firewall rule, autostart) are Phase 7 work.
+Status: **Tested** through Phase 6 (capture, WebRTC streaming, pairing/QR, JSON control API, the
+Next.js web UI, and reliability hardening); remaining items (WebView2 shell, installer verification)
+are Phase 7 work.
 Related: `technology-selection.md`, `audio-pipeline.md`, `networking.md`, `signaling.md`,
 `security.md`, `../decisions/ADR-001-desktop-stack.md`, `../decisions/ADR-002-webrtc-transport.md`,
 `../decisions/ADR-003-device-discovery.md`.
@@ -32,7 +33,7 @@ The host is a workspace of four crates (ADR-001):
 |---|---|
 | `crates/audio` | WASAPI loopback capture via cpal 0.17 (F32 mix format, ~10 ms event-driven), plus resampling to 48 kHz via rubato when the device mix format differs (`audio-pipeline.md`) |
 | `crates/media` | Opus encoding and the webrtc-rs v0.20.x sendonly sender, hidden behind a thin `Sender` trait so the WebRTC library can be swapped without touching the rest of the system (ADR-001) |
-| `crates/server` | axum HTTP static serving of the Next.js export (`web/out`, SPA fallback), the WebSocket signaling endpoint, pairing/session management, and a loopback-only JSON control API (`/api/status|state|settings|disconnect|volume`) |
+| `crates/server` | axum HTTP serving of the embedded Next.js export (rust-embed, SPA fallback; `AUDIOBRIDGE_DEV=1` serves from disk), the WebSocket signaling endpoint, pairing/session management, a loopback-only JSON control API (`/api/status|state|settings|disconnect|volume`), and first-run firewall rule management |
 | `crates/app` | Binary wiring: startup order, configuration, connecting capture to media to server, lifecycle and shutdown |
 
 The crate boundaries are deliberate: `crates/audio` produces 48 kHz stereo F32 buffers and knows
@@ -44,9 +45,9 @@ webrtc-rs, signaling) independently testable and swappable.
 
 One TypeScript codebase (Next.js static export + Tailwind v4 + lucide-react, per
 `technology-selection.md`) is the only UI. It is built once with `next build` into `web/out`, which
-the server serves at runtime from the working directory (embedding into the binary is Phase 7 work).
-There is no Node.js runtime on the user's machine. The same app renders both surfaces, selected at
-load time from the URL:
+is embedded into the server binary at compile time (rust-embed; `crates/server/build.rs` builds the
+UI on demand from a fresh clone). There is no Node.js runtime on the user's machine. The same app
+renders both surfaces, selected at load time from the URL:
 
 - **Desktop dashboard** — opened at `http://127.0.0.1:<port>/` (loopback, no token). Shows the
   pairing URL and QR, live status, the connected device list (volume/disconnect/diagnostics), and
@@ -81,13 +82,15 @@ session, so a drop of the signaling WebSocket does not interrupt already-flowing
 
 ## 4. Deployment shape
 
-- **One executable.** The Next.js static export is served from `web/out` at runtime today; embedding
-  it into the Rust binary (single `.exe` plus an NSIS installer) is Phase 7 work. No runtime installs:
-  no Node.js, no WebRTC SDK, no audio drivers.
+- **One executable.** The Next.js static export is embedded into the Rust binary at compile time
+  (rust-embed), so the server ships as a single `.exe`. Installer: `scripts/install.ps1` (per-user
+  PowerShell installer: copy, firewall rule, Start Menu shortcut, uninstall entry). No runtime
+  installs: no Node.js, no WebRTC SDK, no audio drivers.
 - **LAN-only.** The binary binds to LAN interfaces; media and signaling never leave the local network.
   No account, no cloud endpoint, no telemetry (`security.md`).
-- **Firewall.** A first-run firewall rule (netsh, private profile, program path) is added in Phase 7
-  (`networking.md`).
+- **Firewall.** A first-run firewall rule (netsh, private profile, program path) is added
+  automatically on first run via a self-elevated UAC prompt; `--install-firewall` /
+  `--remove-firewall` flags manage it explicitly (`networking.md`).
 - **Size trade-off.** Embedding webrtc-rs and the UI puts the binary in the ~10–20 MB range
   (ADR-001); accepted in exchange for zero-install, zero-dependency operation.
 

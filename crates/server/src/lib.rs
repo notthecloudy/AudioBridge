@@ -35,6 +35,8 @@
 //! default output device every ~2 seconds and restarts the WASAPI stream when
 //! it changes, notifying the active receiver with a `device_changed` message.
 
+mod embedded;
+pub mod firewall;
 mod opus;
 
 use std::collections::HashMap;
@@ -258,24 +260,36 @@ impl Default for AppState {
     }
 }
 
-/// Build the axum router: static files from `web/out` (the Next.js export),
-/// `GET /qr` serves the pairing QR code, `GET /ws` is the WebRTC signaling
-/// channel, and `/api/*` is the loopback-only control API.
+/// Build the axum router: static files from the embedded `web/out` export (or
+/// from disk when `AUDIOBRIDGE_DEV=1` is set), `GET /qr` serves the pairing QR
+/// code, `GET /ws` is the WebRTC signaling channel, and `/api/*` is the
+/// loopback-only control API. The `/qr`, `/ws`, and `/api/*` routes take
+/// precedence over the static fallback via router order.
 pub fn build_router(state: Arc<AppState>) -> Router {
-    // The Next.js static export lives at the workspace root under web/out.
-    // If it has not been built yet, requests fall through to a 404.
-    let web_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/out");
-    let index_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/out/index.html");
-    Router::new()
+    let router = Router::new()
         .route("/qr", get(qr_handler))
         .route("/ws", get(ws_handler))
         .route("/api/status", get(api_status))
         .route("/api/state", get(api_state))
         .route("/api/settings", post(api_settings))
         .route("/api/disconnect", post(api_disconnect))
-        .route("/api/volume", post(api_volume))
-        .fallback_service(ServeDir::new(web_dir).fallback(ServeFile::new(index_path)))
-        .with_state(state)
+        .route("/api/volume", post(api_volume));
+
+    if std::env::var_os("AUDIOBRIDGE_DEV").is_some() {
+        // Dev escape hatch: serve the UI from disk so it can be iterated on
+        // without rebuilding the binary. The Next.js static export lives at
+        // the workspace root under web/out.
+        let web_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/out");
+        let index_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/out/index.html");
+        router
+            .fallback_service(ServeDir::new(web_dir).fallback(ServeFile::new(index_path)))
+            .with_state(state)
+    } else {
+        // Default: serve the UI from the assets embedded into the binary.
+        router
+            .fallback_service(get(embedded::embedded_handler))
+            .with_state(state)
+    }
 }
 
 /// Reject non-loopback callers: the token and control endpoints must not be

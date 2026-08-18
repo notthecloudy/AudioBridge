@@ -64,7 +64,7 @@ Related: `overview.md`, `signaling.md`, `security.md`, `audio-pipeline.md`,
 
 - Windows Firewall will block an inbound TCP listener - and the WebRTC UDP sockets - on first run,
   which prevents the phone from loading anything. AudioBridge must add an inbound allow rule.
-- **Phase 7 plan (netsh):**
+- **Implemented (Phase 7, netsh):**
   - `netsh advfirewall firewall add rule name="AudioBridge" dir=in action=allow
     program="<path to exe>" profile=private`
   - Scoped to the **private profile** and the **program path**, not a raw port.
@@ -72,8 +72,10 @@ Related: `overview.md`, `signaling.md`, `security.md`, `audio-pipeline.md`,
     profile keeps the rule off public/guest networks; scoping to the program path (not
     `localport=8765`) means the rule travels with the app, survives port changes, and is closed when
     the app is not running.
-  - The rule is added by the installer and/or at first run (elevated), with an explanation in the
-    README and install flow.
+  - The rule is added automatically at first run (self-elevated UAC prompt, best-effort) and via the
+    `--install-firewall` / `--remove-firewall` flags; `scripts/install.ps1` runs `--install-firewall`
+    during install and the generated `uninstall.ps1` runs `--remove-firewall`. `AUDIOBRIDGE_SKIP_FIREWALL=1`
+    disables the first-run check for automated runs. README explains the UAC prompt.
 - Trade-off considered: a raw-port rule (`localport=8765, protocol=TCP`). Rejected because it opens
   the port even when AudioBridge is closed and breaks if the user changes the port.
 - If elevation is declined, the app should detect "phone cannot connect" and point at the firewall

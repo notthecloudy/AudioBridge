@@ -80,130 +80,17 @@
       <button id="connect">Connect</button>
       <button id="disconnect" disabled>Disconnect</button>
     </div>
-    <p id="diag">buffered: ~0 ms | rtt: - | frames: 0 | dropouts: 0</p>
+    <p id="diag">latency: - | rtt: - | jitter: - | frames: 0 | dropouts: 0</p>
   </div>
   <script>
-    // AudioWorklet processor source, loaded from a Blob URL. The worklet keeps
-    // a growing queue of interleaved stereo f32 frames received over the
-    // WebSocket and plays them through the AudioContext.
-    //
-    // Prototype-only resampling: if the context sample rate differs from
-    // 48000 Hz we do simple linear interpolation between source frames.
-    const WORKLET_CODE = `
-class AudioBridgeProcessor extends AudioWorkletProcessor {
-  constructor() {
-    super();
-    this.queue = new Float32Array(0);
-    this.readPos = 0;
-    this.processCalls = 0;
-    this.ratio = 48000 / sampleRate;
-    this.streamChannels = 2; // set from the server hello via the config message
-    this.port.onmessage = (e) => {
-      if (e.data && e.data.type === 'audio') {
-        this.push(new Float32Array(e.data.data));
-      } else if (e.data && e.data.type === 'config') {
-        this.streamChannels = e.data.channels;
-      }
-    };
-  }
-
-  push(data) {
-    // Cap the queue at 500 ms of audio, dropping the oldest frames. If the
-    // AudioContext is suspended or the renderer stalls (page backgrounded,
-    // device errors, or the same-machine feedback loop where the browser's
-    // own output is captured by WASAPI loopback), the queue would otherwise
-    // grow without bound. 500 ms is far above the jitter expected on a LAN,
-    // so this never affects normal operation.
-    const MAX_SAMPLES = 48000 * 2 * 500 / 1000; // 500 ms, stereo, 48 kHz
-    const merged = new Float32Array(Math.min(this.queue.length + data.length, MAX_SAMPLES));
-    const keep = Math.min(this.queue.length, merged.length);
-    merged.set(this.queue.subarray(this.queue.length - keep), 0);
-    merged.set(data.subarray(0, merged.length - keep), keep);
-    this.queue = merged;
-  }
-
-  consume(samples) {
-    const remaining = this.queue.length - samples;
-    if (remaining <= 0) {
-      this.queue = new Float32Array(0);
-      return;
-    }
-    const next = new Float32Array(remaining);
-    next.set(this.queue.subarray(samples));
-    this.queue = next;
-  }
-
-  process(inputs, outputs) {
-    const output = outputs[0];
-    if (!output || output.length === 0) return true;
-    const channels = output.length;
-    const frames = output[0].length;
-    this.processCalls++;
-
-    if (sampleRate === 48000) {
-      if (this.queue.length >= frames * channels) {
-        for (let ch = 0; ch < channels; ch++) {
-          const out = output[ch];
-          for (let i = 0; i < frames; i++) {
-            out[i] = this.queue[i * channels + ch];
-          }
-        }
-        this.consume(frames * channels);
-      } else {
-        // Queue exhausted: the system is silent, output silence.
-        for (let ch = 0; ch < channels; ch++) output[ch].fill(0);
-      }
-    } else {
-      // Prototype-only linear interpolation resampling from 48000 Hz to the
-      // context sample rate. The queue holds interleaved stereo at 48 kHz.
-      const needed = Math.ceil(this.readPos + frames * this.ratio) + 1;
-      if (this.queue.length >= needed * channels) {
-        for (let i = 0; i < frames; i++) {
-          const srcPos = this.readPos;
-          const i0 = Math.floor(srcPos);
-          const frac = srcPos - i0;
-          const i1 = i0 + 1;
-          for (let ch = 0; ch < channels; ch++) {
-            const a = this.queue[i0 * channels + ch];
-            const b = this.queue[i1 * channels + ch];
-            output[ch][i] = a + (b - a) * frac;
-          }
-          this.readPos += this.ratio;
-        }
-        const consumed = Math.floor(this.readPos);
-        this.consume(consumed * channels);
-        this.readPos -= consumed;
-      } else {
-        for (let ch = 0; ch < channels; ch++) output[ch].fill(0);
-      }
-    }
-
-    // Every 375 process calls (~1 s at 128-frame blocks) report how many
-    // frames are queued but not yet played.
-    if (this.processCalls % 375 === 0) {
-      this.port.postMessage({
-        type: 'stats',
-        bufferedFrames: this.streamChannels > 0 ? this.queue.length / this.streamChannels : 0
-      });
-    }
-    return true;
-  }
-}
-
-registerProcessor('audiobridge-processor', AudioBridgeProcessor);
-`;
-
     const state = {
       ws: null,
-      ctx: null,
-      node: null,
-      pingTimer: null,
-      rtt: null,
-      bufferedMs: 0,
+      pc: null,
+      audio: null,
       frames: 0,
       dropouts: 0,
-      streaming: false,
-      streamChannels: 0
+      dropped: 0,
+      latencies: []
     };
 
     const statusEl = document.getElementById('status');
@@ -225,36 +112,69 @@ registerProcessor('audiobridge-processor', AudioBridgeProcessor);
       setStatus('connecting');
       setConnected(true);
 
+      // iOS autoplay unlock: creating an Audio element and calling play()
+      // inside the user-gesture handler lets later play() calls succeed.
+      const audio = new Audio();
+      audio.play().catch(() => {});
+      state.audio = audio;
+
       const ws = new WebSocket('ws://' + location.host + '/ws');
-      ws.binaryType = 'arraybuffer';
       state.ws = ws;
 
       ws.onopen = () => {
-        setStatus('connected');
-        startAudio();
-        startPing();
+        setStatus('negotiating');
+        startPeer(ws);
       };
 
       ws.onmessage = (ev) => {
-        if (typeof ev.data === 'string') {
-          handleJson(ev.data);
-        } else {
-          handleAudio(ev.data);
-        }
+        if (typeof ev.data === 'string') handleJson(ev.data);
       };
 
-      ws.onclose = (ev) => {
-        stopPing();
-        stopAudio();
+      ws.onclose = () => {
+        teardownPeer();
         state.ws = null;
-        state.streaming = false;
         setConnected(false);
-        setStatus('disconnected' + (ev.reason ? ': ' + ev.reason : ''));
+        setStatus('disconnected');
       };
 
       ws.onerror = () => {
         setStatus('error: websocket error');
       };
+    }
+
+    function startPeer(ws) {
+      const pc = new RTCPeerConnection({ iceServers: [] });
+      state.pc = pc;
+
+      pc.onicecandidate = (ev) => {
+        if (ev.candidate && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'ice', candidate: ev.candidate.toJSON() }));
+        }
+      };
+
+      pc.ontrack = (ev) => {
+        if (ev.streams && ev.streams[0]) {
+          state.audio.srcObject = ev.streams[0];
+          state.audio.play().catch(() => {});
+          setStatus('streaming');
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+          setStatus('error: ' + pc.connectionState);
+        }
+      };
+
+      // Receive-only audio: the server sends Opus, we never send anything.
+      pc.addTransceiver('audio', { direction: 'recvonly' });
+
+      pc.createOffer()
+        .then((offer) => pc.setLocalDescription(offer))
+        .then(() => {
+          ws.send(JSON.stringify({ type: 'offer', sdp: pc.localDescription.sdp }));
+        })
+        .catch((err) => setStatus('error: ' + err.message));
     }
 
     function handleJson(text) {
@@ -265,93 +185,54 @@ registerProcessor('audiobridge-processor', AudioBridgeProcessor);
         setStatus('error: bad json from server');
         return;
       }
-      if (msg.type === 'hello') {
-        // Record stream parameters (sample_rate, channels, chunk_frames).
-        state.streamChannels = msg.channels;
-        if (state.node) {
-          state.node.port.postMessage({ type: 'config', channels: msg.channels });
-        }
-      } else if (msg.type === 'stats') {
-        state.frames = msg.frames;
-        state.dropouts = msg.dropouts;
-      } else if (msg.type === 'pong') {
-        state.rtt = Math.max(0, performance.now() - msg.t);
-      }
-    }
-
-    function handleAudio(data) {
-      if (!state.streaming) {
-        state.streaming = true;
-        setStatus('streaming');
-      }
-      if (state.node) {
-        state.node.port.postMessage({ type: 'audio', data: data }, [data]);
-      }
-    }
-
-    async function startAudio() {
-      try {
-        const ctx = new AudioContext({ sampleRate: 48000 });
-        state.ctx = ctx;
-        const blob = new Blob([WORKLET_CODE], { type: 'application/javascript' });
-        const url = URL.createObjectURL(blob);
-        await ctx.audioWorklet.addModule(url);
-        URL.revokeObjectURL(url);
-        state.node = new AudioWorkletNode(ctx, 'audiobridge-processor');
-        if (state.streamChannels) {
-          state.node.port.postMessage({ type: 'config', channels: state.streamChannels });
-        }
-        state.node.port.onmessage = (e) => {
-          if (e.data && e.data.type === 'stats') {
-            state.bufferedMs = (e.data.bufferedFrames / 48000) * 1000;
+      switch (msg.type) {
+        case 'hello':
+          // Stream parameters (sample_rate, channels, chunk_frames) are
+          // informational; the WebRTC track carries the actual format.
+          break;
+        case 'answer':
+          if (state.pc) {
+            state.pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp })
+              .catch((err) => setStatus('error: ' + err.message));
           }
-        };
-        state.node.connect(ctx.destination);
-        if (ctx.state === 'suspended') {
-          ctx.resume().catch(() => {});
-        }
-      } catch (err) {
-        setStatus('error: ' + err.message);
+          break;
+        case 'ice':
+          if (state.pc && msg.candidate) {
+            state.pc.addIceCandidate(msg.candidate).catch(() => {});
+          }
+          break;
+        case 'state':
+          if (msg.state === 'connected') setStatus('connected');
+          break;
+        case 'stats':
+          state.frames = msg.frames;
+          state.dropouts = msg.dropouts;
+          state.dropped = msg.dropped;
+          break;
+        case 'error':
+          setStatus('error: ' + msg.message);
+          break;
       }
     }
 
-    function stopAudio() {
-      if (state.node) {
-        try { state.node.disconnect(); } catch (e) { /* ignore */ }
-        state.node = null;
+    function teardownPeer() {
+      if (state.pc) {
+        try { state.pc.close(); } catch (e) { /* ignore */ }
+        state.pc = null;
       }
-      if (state.ctx) {
-        state.ctx.close().catch(() => {});
-        state.ctx = null;
+      if (state.audio) {
+        state.audio.srcObject = null;
       }
-      state.bufferedMs = 0;
-    }
-
-    function startPing() {
-      stopPing();
-      state.pingTimer = setInterval(() => {
-        if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-          state.ws.send(JSON.stringify({ type: 'ping', t: performance.now() }));
-        }
-      }, 2000);
-    }
-
-    function stopPing() {
-      if (state.pingTimer) {
-        clearInterval(state.pingTimer);
-        state.pingTimer = null;
-      }
+      state.latencies = [];
     }
 
     function disconnect() {
-      stopPing();
       if (state.ws) {
         state.ws.onclose = null;
         state.ws.close();
         state.ws = null;
       }
-      stopAudio();
-      state.streaming = false;
+      teardownPeer();
       setConnected(false);
       setStatus('idle');
     }
@@ -359,12 +240,52 @@ registerProcessor('audiobridge-processor', AudioBridgeProcessor);
     connectBtn.addEventListener('click', connect);
     disconnectBtn.addEventListener('click', disconnect);
 
-    // Diagnostics line, updated once per second.
-    setInterval(() => {
-      const rtt = state.rtt === null ? '-' : Math.round(state.rtt) + ' ms';
+    // Diagnostics: poll WebRTC stats once per second and estimate end-to-end
+    // latency as rtt/2 + jitter + encode (20 ms) + playout (30 ms), with a
+    // rolling p95 over the last 10 samples.
+    setInterval(async () => {
+      if (!state.pc) {
+        diagEl.textContent =
+          'latency: - | rtt: - | jitter: - | frames: ' + state.frames +
+          ' | dropouts: ' + state.dropouts;
+        return;
+      }
+      let rtt = null;
+      let jitter = null;
+      try {
+        const stats = await state.pc.getStats();
+        stats.forEach((report) => {
+          if (report.type === 'candidate-pair' && report.state === 'succeeded' &&
+              report.currentRoundTripTime !== undefined) {
+            rtt = report.currentRoundTripTime * 1000;
+          }
+          if (report.type === 'inbound-rtp' && report.kind === 'audio' &&
+              report.jitterBufferDelay !== undefined &&
+              report.jitterBufferEmittedCount > 0) {
+            jitter = (report.jitterBufferDelay / report.jitterBufferEmittedCount) * 1000;
+          }
+        });
+      } catch (e) {
+        // getStats can throw while the peer is tearing down; ignore.
+      }
+
+      let latencyText = '-';
+      if (rtt !== null && jitter !== null) {
+        const latency = rtt / 2 + jitter + 20 + 30;
+        state.latencies.push(latency);
+        if (state.latencies.length > 10) state.latencies.shift();
+        const sorted = state.latencies.slice().sort((a, b) => a - b);
+        const p95 = sorted[Math.floor(sorted.length * 0.95) - 1] ?? sorted[sorted.length - 1];
+        latencyText = Math.round(p95) + ' ms';
+      }
+
       diagEl.textContent =
-        'buffered: ~' + Math.round(state.bufferedMs) + ' ms | rtt: ' + rtt +
-        ' | frames: ' + state.frames + ' | dropouts: ' + state.dropouts;
+        'latency: ' + latencyText +
+        ' | rtt: ' + (rtt === null ? '-' : Math.round(rtt) + ' ms') +
+        ' | jitter: ' + (jitter === null ? '-' : Math.round(jitter) + ' ms') +
+        ' | frames: ' + state.frames +
+        ' | dropouts: ' + state.dropouts +
+        ' | dropped: ' + state.dropped;
     }, 1000);
   </script>
 </body>

@@ -18,3 +18,15 @@ axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net"] }
 serde_json = "1"
 local-ip-address = "0.6"
+webrtc = "0.20"
+opus = "0.3"
+bytes = "1"
+rand = "0.9"
+async-trait = "0.1"
+
+# audiopus_sys 0.2.2 (behind `opus 0.3`) builds the bundled libopus with CMake,
+# but its CMakeLists.txt declares `cmake_minimum_required` < 3.5, which CMake
+# >= 4.0 rejects. The vendored copy passes `-DCMAKE_POLICY_VERSION_MINIMUM=3.5`
+# to opt back in. See vendor/audiopus_sys/build.rs.
+[patch.crates-io]
+audiopus_sys = { path = "vendor/audiopus_sys" }

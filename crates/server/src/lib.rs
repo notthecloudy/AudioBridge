@@ -1,9 +1,10 @@
-//! AudioBridge WebSocket streaming server.
+//! AudioBridge WebRTC streaming server.
 //!
 //! Captures the WASAPI loopback mix of the default output device and streams
-//! it as little-endian interleaved `f32` chunks over a WebSocket to a browser
-//! page. Phase 2 transport is a plain WebSocket; Phase 3 replaces it with
-//! WebRTC.
+//! it to a browser page as a sendonly Opus WebRTC stream. The `/ws` route is a
+//! local signaling channel: the browser initiates the offer, the server
+//! answers, and ICE candidates flow both ways. At most one receiver is active
+//! at a time.
 //!
 //! # Why the capture stream is built here with cpal directly
 //!
@@ -11,16 +12,21 @@
 //! exposes statistics, not raw samples. To forward raw audio we build the
 //! loopback stream here with cpal directly (same recipe as Phase 1: an input
 //! stream on the default *output* device, which WASAPI treats as loopback),
-//! reusing `audiobridge_audio::CaptureStats` and `compute_rms`. Phase 3 should
-//! give `CaptureStream` a data-callback or raw-sample channel so this setup is
-//! not duplicated.
+//! reusing `audiobridge_audio::CaptureStats` and `compute_rms`. A future phase
+//! should give `CaptureStream` a data-callback or raw-sample channel so this
+//! setup is not duplicated.
 //!
-//! # Audio callback discipline
+//! # Audio pipeline
 //!
 //! The WASAPI data callback must not block. It copies the chunk into a
 //! `Vec<f32>` and `try_send`s it into a bounded `tokio::sync::mpsc` channel;
-//! on a full channel the chunk is dropped and a counter is incremented. A
-//! tokio task drains the channel and forwards each chunk to the broadcast.
+//! on a full channel the chunk is dropped and a counter is incremented. The
+//! encode task drains the channel, buffers two 10 ms chunks into one 20 ms
+//! stereo frame, encodes it with Opus (48 kHz, 128 kbps, inband FEC), and
+//! writes the encoded frame to the active `TrackLocalStaticSample`, which
+//! packetizes it into RTP.
+
+mod opus;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -30,46 +36,75 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use audiobridge_audio::capture::compute_rms;
 use audiobridge_audio::CaptureStats;
-use axum::extract::ws::close_code;
-use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::{Html, Response};
 use axum::routing::get;
 use axum::Router;
+use bytes::Bytes;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use tokio::sync::broadcast;
+use rtc::ice::mdns::MulticastDnsMode;
+use rtc::media::Sample;
+use rtc::peer_connection::configuration::media_engine::MIME_TYPE_OPUS;
+use rtc::rtp_transceiver::rtp_sender::{
+    RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
+    RtpCodecKind,
+};
+use tokio::sync::watch;
+use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
+use webrtc::media_stream::track_local::TrackLocal;
+use webrtc::media_stream::MediaStreamTrack;
+use webrtc::peer_connection::{
+    MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
+    RTCConfigurationBuilder, RTCIceCandidateInit, RTCPeerConnectionIceEvent,
+    RTCPeerConnectionState, RTCSessionDescription, SettingEngine,
+};
+
+/// The track currently being fed encoded audio, if a receiver is connected.
+#[derive(Clone)]
+pub struct ActiveTrack {
+    pub track: Arc<TrackLocalStaticSample>,
+    pub ssrc: u32,
+}
 
 /// Shared server state.
 pub struct AppState {
     /// Capture statistics, updated from the WASAPI data/error callbacks.
     pub stats: Arc<Mutex<CaptureStats>>,
-    /// Broadcast channel carrying audio chunks (`Message::Binary`) and stats
-    /// (`Message::Text`) to all connected WebSocket clients. Capacity ~1000
-    /// messages (~10 s of audio at 100 chunks/s).
-    pub tx: broadcast::Sender<Message>,
-    /// Chunks dropped because the forwarding channel was full (clients cannot
-    /// keep up). Reported to the page as `dropped`.
-    pub ws_dropped: Arc<AtomicU64>,
-    /// Total frames forwarded to the broadcast (used for the per-client lag
-    /// policy).
-    pub total_frames: Arc<AtomicU64>,
+    /// Latest stats JSON, broadcast to connected clients once per second.
+    pub stats_tx: watch::Sender<serde_json::Value>,
+    /// Chunks dropped because the capture-to-encode channel was full.
+    pub dropped: Arc<AtomicU64>,
     /// Actual stream parameters, set once at capture startup.
     pub sample_rate: AtomicU32,
     pub channels: AtomicU32,
     pub chunk_frames: AtomicU32,
+    /// The track the encode task writes Opus frames to, while a receiver is
+    /// connected.
+    pub active_track: Arc<Mutex<Option<ActiveTrack>>>,
+    /// Session guard: at most one active receiver at a time.
+    pub active_session: Arc<Mutex<Option<u64>>>,
 }
 
 impl AppState {
     pub fn new() -> Self {
-        let (tx, _rx) = broadcast::channel(1000);
+        let (stats_tx, _rx) = watch::channel(serde_json::json!({
+            "type": "stats",
+            "frames": 0,
+            "rms": 0.0,
+            "peak": 0.0,
+            "dropouts": 0,
+            "dropped": 0,
+        }));
         Self {
             stats: Arc::new(Mutex::new(CaptureStats::default())),
-            tx,
-            ws_dropped: Arc::new(AtomicU64::new(0)),
-            total_frames: Arc::new(AtomicU64::new(0)),
+            stats_tx,
+            dropped: Arc::new(AtomicU64::new(0)),
             sample_rate: AtomicU32::new(48_000),
             channels: AtomicU32::new(2),
             chunk_frames: AtomicU32::new(480),
+            active_track: Arc::new(Mutex::new(None)),
+            active_session: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -80,8 +115,8 @@ impl Default for AppState {
     }
 }
 
-/// Build the axum router: `GET /` serves the receiver page, `GET /ws` upgrades
-/// to the streaming WebSocket.
+/// Build the axum router: `GET /` serves the receiver page, `GET /ws` is the
+/// WebRTC signaling channel.
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(index))
@@ -93,15 +128,40 @@ async fn index() -> Html<&'static str> {
     Html(include_str!("index.html"))
 }
 
-async fn ws_handler(
-    ws: WebSocketUpgrade,
-    State(state): State<Arc<AppState>>,
-) -> Response {
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
 
-/// Handle a single WebSocket client: hello, then forward broadcast messages,
-/// answer pings, and close clients that fall too far behind.
+/// Session guard: at most one active receiver at a time. Returns `Ok(())` if
+/// the session can be acquired, or an error message if another receiver is
+/// already connected.
+pub fn try_acquire_session(state: &AppState) -> Result<(), String> {
+    let mut session = state.active_session.lock().unwrap_or_else(|e| e.into_inner());
+    if session.is_some() {
+        return Err("another receiver is connected".to_string());
+    }
+    *session = Some(next_session_id());
+    Ok(())
+}
+
+/// Release the session guard (on WS close or failed peer creation).
+pub fn release_session(state: &AppState) {
+    let mut session = state.active_session.lock().unwrap_or_else(|e| e.into_inner());
+    *session = None;
+}
+
+fn next_session_id() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+fn clear_active_track(state: &AppState) {
+    let mut active = state.active_track.lock().unwrap_or_else(|e| e.into_inner());
+    *active = None;
+}
+
+/// Handle a single WebSocket signaling client: hello, then offer/ICE exchange,
+/// forwarding server-pushed messages (answer, ice, state, stats, error).
 async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
     let hello = serde_json::json!({
         "type": "hello",
@@ -114,16 +174,11 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
         return;
     }
 
-    let mut rx = state.tx.subscribe();
-    let chunk_frames = u64::from(state.chunk_frames.load(Ordering::Relaxed));
-    // Frames broadcast before this client subscribed can never be delivered to
-    // it (tokio broadcast receivers only see messages sent after subscribe),
-    // so exclude them from the lag computation. Without this baseline, any
-    // client connecting more than ~0.4 s after server start would instantly
-    // trip the slow-client policy.
-    let baseline = state.total_frames.load(Ordering::Relaxed);
-    let mut forwarded_frames: u64 = 0;
-    let mut dropped_frames: u64 = 0;
+    // Channel the peer handler pushes ice/state messages into; the loop below
+    // is the only task that writes to the socket.
+    let (msg_tx, mut msg_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+    let mut stats_rx = state.stats_tx.subscribe();
+    let mut peer: Option<Arc<dyn PeerConnection>> = None;
 
     loop {
         tokio::select! {
@@ -131,13 +186,50 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-                            if value.get("type").and_then(|t| t.as_str()) == Some("ping") {
-                                if let Some(t) = value.get("t").and_then(|t| t.as_f64()) {
-                                    let pong = serde_json::json!({ "type": "pong", "t": t });
-                                    if socket.send(Message::Text(pong.to_string().into())).await.is_err() {
-                                        break;
+                            match value.get("type").and_then(|t| t.as_str()) {
+                                Some("offer") => {
+                                    if peer.is_some() {
+                                        continue;
+                                    }
+                                    let sdp = value
+                                        .get("sdp")
+                                        .and_then(|s| s.as_str())
+                                        .unwrap_or_default()
+                                        .to_owned();
+                                    match try_acquire_session(&state) {
+                                        Ok(()) => {
+                                            match create_peer(Arc::clone(&state), msg_tx.clone(), sdp).await {
+                                                Ok(pc) => peer = Some(pc),
+                                                Err(e) => {
+                                                    release_session(&state);
+                                                    let msg = serde_json::json!({
+                                                        "type": "error",
+                                                        "message": format!("failed to create peer: {e:#}"),
+                                                    });
+                                                    if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Err(message) => {
+                                            let msg = serde_json::json!({ "type": "error", "message": message });
+                                            if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
+                                                break;
+                                            }
+                                        }
                                     }
                                 }
+                                Some("ice") => {
+                                    if let Some(pc) = &peer {
+                                        if let Some(candidate) = value.get("candidate").and_then(parse_ice_candidate) {
+                                            if let Err(e) = pc.add_ice_candidate(candidate).await {
+                                                tracing::debug!(error = %e, "add_ice_candidate failed");
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -146,52 +238,175 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
                     _ => {}
                 }
             }
-            outgoing = rx.recv() => {
+            outgoing = msg_rx.recv() => {
                 match outgoing {
-                    Ok(msg) => {
-                        if let Message::Binary(_) = &msg {
-                            forwarded_frames += chunk_frames;
-                        }
+                    Some(msg) => {
                         if socket.send(msg).await.is_err() {
                             break;
                         }
-                        // Prototype slow-client policy: if this client has not
-                        // consumed more than ~400 ms of audio (20000 frames at
-                        // 48 kHz), close it. WebRTC replaces this in Phase 3.
-                        let lag = state
-                            .total_frames
-                            .load(Ordering::Relaxed)
-                            .saturating_sub(baseline)
-                            .saturating_sub(forwarded_frames);
-                        if lag > 20_000 {
-                            tracing::warn!(lag_frames = lag, "closing slow websocket client");
-                            let _ = socket
-                                .send(Message::Close(Some(CloseFrame {
-                                    code: close_code::POLICY,
-                                    reason: "client too slow".into(),
-                                })))
-                                .await;
-                            break;
-                        }
                     }
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        dropped_frames += n * chunk_frames;
-                        if dropped_frames > 20_000 {
-                            let _ = socket
-                                .send(Message::Close(Some(CloseFrame {
-                                    code: close_code::POLICY,
-                                    reason: "client too slow".into(),
-                                })))
-                                .await;
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    None => break,
+                }
+            }
+            _ = stats_rx.changed() => {
+                let msg = stats_rx.borrow_and_update().clone();
+                if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
+                    break;
                 }
             }
         }
     }
-    tracing::debug!(forwarded_frames, dropped_frames, "websocket client disconnected");
+
+    // Teardown: close the peer and release the session.
+    if let Some(pc) = peer.take() {
+        let _ = pc.close().await;
+    }
+    clear_active_track(&state);
+    release_session(&state);
+    tracing::debug!("websocket client disconnected");
+}
+
+/// Map a browser `RTCIceCandidateInit` JSON object (camelCase) to the rtc
+/// snake_case struct.
+fn parse_ice_candidate(value: &serde_json::Value) -> Option<RTCIceCandidateInit> {
+    Some(RTCIceCandidateInit {
+        candidate: value.get("candidate")?.as_str()?.to_owned(),
+        sdp_mid: value.get("sdpMid").and_then(|v| v.as_str()).map(str::to_owned),
+        sdp_mline_index: value
+            .get("sdpMLineIndex")
+            .and_then(|v| v.as_u64())
+            .map(|i| i as u16),
+        username_fragment: value
+            .get("usernameFragment")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+        url: None,
+    })
+}
+
+/// Handler trait object pushed into the peer connection. Forwards ICE
+/// candidates and connection-state changes over the signaling WebSocket.
+struct PeerHandler {
+    tx: tokio::sync::mpsc::UnboundedSender<Message>,
+}
+
+#[async_trait::async_trait]
+impl PeerConnectionEventHandler for PeerHandler {
+    async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+        // The end-of-candidates event carries an empty candidate; skip it.
+        match event.candidate.to_json() {
+            Ok(init) if !init.candidate.is_empty() => {
+                let msg = serde_json::json!({
+                    "type": "ice",
+                    "candidate": init,
+                });
+                let _ = self.tx.send(Message::Text(msg.to_string().into()));
+            }
+            _ => {}
+        }
+    }
+
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        let msg = serde_json::json!({
+            "type": "state",
+            "state": state.to_string(),
+        });
+        let _ = self.tx.send(Message::Text(msg.to_string().into()));
+    }
+}
+
+/// Build a peer connection for an incoming offer, add the sendonly Opus track,
+/// answer, and store the track for the encode task.
+async fn create_peer(
+    state: Arc<AppState>,
+    msg_tx: tokio::sync::mpsc::UnboundedSender<Message>,
+    offer_sdp: String,
+) -> Result<Arc<dyn PeerConnection>> {
+    let mut media_engine = MediaEngine::default();
+    // Register Opus with stereo=1 FIRST: `add_codec` deduplicates by
+    // (mime_type, payload_type), so registering after `register_default_codecs`
+    // would silently keep the non-stereo fmtp.
+    media_engine.register_codec(
+        RTCRtpCodecParameters {
+            rtp_codec: RTCRtpCodec {
+                mime_type: MIME_TYPE_OPUS.to_owned(),
+                clock_rate: 48000,
+                channels: 2,
+                sdp_fmtp_line: "minptime=10;useinbandfec=1;stereo=1".to_owned(),
+                rtcp_feedback: vec![],
+            },
+            payload_type: 111,
+        },
+        RtpCodecKind::Audio,
+    )?;
+    media_engine.register_default_codecs()?;
+
+    let mut setting_engine = SettingEngine::default();
+    // mDNS must stay enabled so browser-obfuscated candidates (.local) can be
+    // resolved on the same subnet. The builder default is Disabled and the
+    // SettingEngine default is QueryOnly, so set QueryAndGather explicitly.
+    setting_engine.set_multicast_dns_mode(MulticastDnsMode::QueryAndGather);
+
+    let handler = Arc::new(PeerHandler { tx: msg_tx.clone() });
+
+    let pc = PeerConnectionBuilder::new()
+        .with_configuration(RTCConfigurationBuilder::default().build())
+        .with_media_engine(media_engine)
+        .with_setting_engine(setting_engine)
+        .with_handler(handler)
+        .with_udp_addrs(vec!["0.0.0.0:0".to_owned()])
+        .build()
+        .await?;
+
+    let result = async {
+        let ssrc = rand::random::<u32>();
+        let track = Arc::new(TrackLocalStaticSample::new(MediaStreamTrack::new(
+            "audio-stream".to_owned(),
+            "audio-track".to_owned(),
+            "audio-label".to_owned(),
+            RtpCodecKind::Audio,
+            vec![RTCRtpEncodingParameters {
+                rtp_coding_parameters: RTCRtpCodingParameters {
+                    ssrc: Some(ssrc),
+                    ..Default::default()
+                },
+                codec: RTCRtpCodec {
+                    mime_type: "audio/opus".to_owned(),
+                    clock_rate: 48000,
+                    channels: 2,
+                    sdp_fmtp_line: "minptime=10;useinbandfec=1;stereo=1".to_owned(),
+                    rtcp_feedback: vec![],
+                },
+                ..Default::default()
+            }],
+        ))?);
+        pc.add_track(Arc::clone(&track) as Arc<dyn TrackLocal>).await?;
+
+        let offer = RTCSessionDescription::offer(offer_sdp)?;
+        pc.set_remote_description(offer).await?;
+
+        let answer = pc.create_answer(None).await?;
+        pc.set_local_description(answer.clone()).await?;
+
+        let answer_msg = serde_json::json!({
+            "type": "answer",
+            "sdp": answer.sdp,
+        });
+        let _ = msg_tx.send(Message::Text(answer_msg.to_string().into()));
+
+        *state.active_track.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(ActiveTrack { track, ssrc });
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+
+    match result {
+        Ok(()) => Ok(Arc::new(pc)),
+        Err(e) => {
+            let _ = pc.close().await;
+            Err(e)
+        }
+    }
 }
 
 /// Handle used by [`run`] to shut the capture thread down cleanly.
@@ -200,7 +415,7 @@ pub struct CaptureHandle {
     paused: std::sync::mpsc::Receiver<()>,
 }
 
-/// Start the capture thread and the chunk-forwarding task, waiting until the
+/// Start the capture thread and the Opus encode task, waiting until the
 /// capture stream is actually running (or has failed).
 pub async fn spawn_capture(state: Arc<AppState>) -> Result<CaptureHandle> {
     let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Vec<f32>>(200);
@@ -236,7 +451,7 @@ pub async fn spawn_capture(state: Arc<AppState>) -> Result<CaptureHandle> {
         })
         .context("failed to spawn capture thread")?;
 
-    tokio::spawn(forward_chunks(chunk_rx, Arc::clone(&state)));
+    tokio::spawn(encode_task(chunk_rx, Arc::clone(&state)));
 
     tokio::select! {
         result = startup_rx => match result {
@@ -300,7 +515,7 @@ fn build_capture_stream(
     );
 
     let stats_cb = Arc::clone(&state.stats);
-    let dropped_cb = Arc::clone(&state.ws_dropped);
+    let dropped_cb = Arc::clone(&state.dropped);
     let chunk_tx_cb = chunk_tx.clone();
     let data_cb = move |data: &[f32], _: &cpal::InputCallbackInfo| {
         let mut s = stats_cb.lock().unwrap_or_else(|e| e.into_inner());
@@ -313,8 +528,8 @@ fn build_capture_stream(
             s.peak_rms = rms;
         }
         drop(s);
-        // Non-blocking hand-off to the tokio forwarding task. On a full
-        // channel the chunk is dropped and counted.
+        // Non-blocking hand-off to the encode task. On a full channel the
+        // chunk is dropped and counted.
         let chunk: Vec<f32> = data.to_vec();
         if chunk_tx_cb.try_send(chunk).is_err() {
             dropped_cb.fetch_add(1, Ordering::Relaxed);
@@ -335,19 +550,76 @@ fn build_capture_stream(
     Ok(stream)
 }
 
-/// Drain the chunk channel and forward each chunk to the broadcast as a
-/// little-endian interleaved `f32` binary message.
-async fn forward_chunks(mut rx: tokio::sync::mpsc::Receiver<Vec<f32>>, state: Arc<AppState>) {
-    while let Some(chunk) = rx.recv().await {
-        let mut bytes = Vec::with_capacity(chunk.len() * 4);
-        for sample in &chunk {
-            bytes.extend_from_slice(&sample.to_le_bytes());
+/// Drain the chunk channel, buffer two 10 ms chunks into one 20 ms stereo
+/// frame, encode it with Opus, and write it to the active track. If the
+/// channel is empty for more than a second (WASAPI delivers nothing during
+/// silence), the partial-frame buffer is reset.
+async fn encode_task(mut rx: tokio::sync::mpsc::Receiver<Vec<f32>>, state: Arc<AppState>) {
+    let sample_rate = state.sample_rate.load(Ordering::Relaxed);
+    if sample_rate != 48_000 {
+        tracing::error!(sample_rate, "opus encoding requires a 48 kHz capture stream");
+        return;
+    }
+    let mut enc = match opus::OpusEncoder::new() {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to create opus encoder");
+            return;
         }
-        state.total_frames.fetch_add(
-            u64::from(state.chunk_frames.load(Ordering::Relaxed)),
-            Ordering::Relaxed,
-        );
-        let _ = state.tx.send(Message::Binary(bytes.into()));
+    };
+
+    // One 20 ms frame at 48 kHz stereo: 960 samples per channel, interleaved.
+    const FRAME_SAMPLES: usize = 960 * 2;
+    let mut pending: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES);
+    let mut out = vec![0u8; 4000];
+
+    loop {
+        tokio::select! {
+            chunk = rx.recv() => {
+                match chunk {
+                    Some(chunk) => {
+                        pending.extend_from_slice(&chunk);
+                        if pending.len() >= FRAME_SAMPLES {
+                            let frame: Vec<f32> = pending.drain(..FRAME_SAMPLES).collect();
+                            match enc.encode(&frame, &mut out) {
+                                Ok(n) => {
+                                    let data = Bytes::copy_from_slice(&out[..n]);
+                                    let active = state
+                                        .active_track
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .clone();
+                                    if let Some(active) = active {
+                                        let sample = Sample {
+                                            data,
+                                            duration: Duration::from_millis(20),
+                                            ..Sample::default()
+                                        };
+                                        if let Err(e) = active
+                                            .track
+                                            .sample_writer(active.ssrc, 111)
+                                            .write_sample(&sample)
+                                            .await
+                                        {
+                                            tracing::debug!(error = %e, "write_sample failed (expected during teardown)");
+                                        }
+                                    }
+                                }
+                                Err(e) => tracing::debug!(error = %e, "opus encode failed"),
+                            }
+                        }
+                    }
+                    None => break,
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                // Silence gap: drop any partial frame so stale audio is not
+                // mixed into the next real frame.
+                if !pending.is_empty() {
+                    pending.clear();
+                }
+            }
+        }
     }
 }
 
@@ -358,7 +630,7 @@ async fn stats_task(state: Arc<AppState>) {
     loop {
         interval.tick().await;
         let stats = state.stats.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let dropped = state.ws_dropped.load(Ordering::Relaxed);
+        let dropped = state.dropped.load(Ordering::Relaxed);
         let msg = serde_json::json!({
             "type": "stats",
             "frames": stats.frames,
@@ -368,7 +640,7 @@ async fn stats_task(state: Arc<AppState>) {
             "dropped": dropped,
         });
         tracing::info!(
-            "{:.1}s | frames: {} | last cb: {} frames | rms: {:.3} | peak: {:.3} | dropouts: {} | ws dropped: {}",
+            "{:.1}s | frames: {} | last cb: {} frames | rms: {:.3} | peak: {:.3} | dropouts: {} | dropped: {}",
             start.elapsed().as_secs_f32(),
             stats.frames,
             stats.last_frame_frames,
@@ -377,11 +649,11 @@ async fn stats_task(state: Arc<AppState>) {
             stats.dropouts,
             dropped,
         );
-        let _ = state.tx.send(Message::Text(msg.to_string().into()));
+        let _ = state.stats_tx.send(msg);
     }
 }
 
-/// Serve the router, run capture forwarding and the stats task, and shut down
+/// Serve the router, run capture encoding and the stats task, and shut down
 /// cleanly on Ctrl-C (pause capture, print final stats, exit 0).
 pub async fn run(state: Arc<AppState>, addr: SocketAddr) -> Result<()> {
     let handle = spawn_capture(Arc::clone(&state)).await?;
@@ -405,12 +677,12 @@ pub async fn run(state: Arc<AppState>, addr: SocketAddr) -> Result<()> {
     let _ = handle.paused.recv_timeout(Duration::from_secs(2));
     let stats = state.stats.lock().unwrap_or_else(|e| e.into_inner()).clone();
     println!(
-        "[INFO] final stats: frames: {} | rms: {:.3} | peak: {:.3} | dropouts: {} | ws dropped: {}",
+        "[INFO] final stats: frames: {} | rms: {:.3} | peak: {:.3} | dropouts: {} | dropped: {}",
         stats.frames,
         stats.recent_rms,
         stats.peak_rms,
         stats.dropouts,
-        state.ws_dropped.load(Ordering::Relaxed),
+        state.dropped.load(Ordering::Relaxed),
     );
     Ok(())
 }

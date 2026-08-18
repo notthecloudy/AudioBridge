@@ -556,8 +556,9 @@ async fn qr_handler(
         Ok(code) => {
             let svg = code.render::<qrcode::render::svg::Color>().build();
             // Embed the encoded URL as an SVG <title> so the QR's content is
-            // discoverable (and the /qr test can assert it).
-            let svg = svg.replacen("<svg", &format!("<svg><title>{url}</title>"), 1);
+            // discoverable (and the /qr test can assert it). The title must be
+            // inserted after the start tag's attributes, or the SVG is invalid.
+            let svg = insert_svg_title(&svg, &url);
             ([(header::CONTENT_TYPE, "image/svg+xml")], svg).into_response()
         }
         Err(e) => {
@@ -565,6 +566,31 @@ async fn qr_handler(
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
+}
+
+/// Insert `<title>{title}</title>` immediately after the `<svg ...>` start
+/// tag's closing `>`, keeping the document well-formed (attributes intact).
+fn insert_svg_title(svg: &str, title: &str) -> String {
+    let Some(start) = svg.find("<svg") else {
+        return svg.to_string();
+    };
+    let Some(gt) = svg[start..].find('>') else {
+        return svg.to_string();
+    };
+    let pos = start + gt + 1;
+    format!(
+        "{}<title>{}</title>{}",
+        &svg[..pos],
+        xml_escape(title),
+        &svg[pos..]
+    )
+}
+
+/// Escape a string for safe inclusion in XML/HTML text content.
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 async fn ws_handler(

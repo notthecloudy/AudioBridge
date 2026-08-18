@@ -23,6 +23,8 @@ opus = "0.3"
 bytes = "1"
 rand = "0.9"
 async-trait = "0.1"
+subtle = "2"
+qrcode = "0.14"
 
 # audiopus_sys 0.2.2 (behind `opus 0.3`) builds the bundled libopus with CMake,
 # but its CMakeLists.txt declares `cmake_minimum_required` < 3.5, which CMake

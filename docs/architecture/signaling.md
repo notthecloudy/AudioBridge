@@ -1,6 +1,7 @@
 # Signaling (WebSocket Control Plane)
 
-Status: **Not yet tested** (protocol specified here; to be exercised in Phase 3).
+Status: **Tested** (Phase 4: pairing token in URL query, close codes 4001/4002, origin validation);
+parts describing `welcome`/`bye`/server-initiated offers remain **Not yet tested** (future phases).
 Related: `../research/safari-web-audio.md`, `../research/webrtc.md`, `networking.md`, `security.md`,
 `overview.md`, `../decisions/ADR-002-webrtc-transport.md`.
 
@@ -10,9 +11,12 @@ WebSockets carry only control traffic - never audio. Per ADR-002, WebRTC (Opus o
 audio transport; the `/ws` channel handles pairing, SDP/ICE exchange, state, and diagnostics. The
 socket lives on the same TCP port as the static files (`networking.md`).
 
+Pairing is done by the **pairing token in the URL query string**: the receiver page opens
+`ws://<host>/ws?token=XXX` (`security.md`). The token is validated on connect, before any message is
+sent; a missing or wrong token closes the socket with code 4001/4002 (section 7).
+
 All messages are JSON objects with a `type` field. Errors carry a `message` string that is
-**human-readable** and shown verbatim in the UI (for example: `"This session code is no longer valid.
-Open the current QR code from the desktop app."`) - never a stack trace or raw protocol dump.
+**human-readable** and shown verbatim in the UI - never a stack trace or raw protocol dump.
 
 ## 2. Messages
 
@@ -20,7 +24,7 @@ Open the current QR code from the desktop app."`) - never a stack trace or raw p
 
 | type | purpose | payload |
 |---|---|---|
-| `hello` | identify on connect | `token`; `deviceInfo` (`ua`, `platform`, optional `screenSize`) for diagnostics and offer-direction choice |
+| `hello` | identify on connect | `deviceInfo` (`ua`, `platform`, optional `screenSize`) for diagnostics and offer-direction choice. The pairing token no longer travels here - it is in the URL query (`?token=`). |
 | `offer` | client-initiated SDP offer | `sdp` |
 | `answer` | answer to a server-initiated offer | `sdp` |
 | `ice` | ICE candidate | `candidate` |
@@ -38,6 +42,10 @@ Open the current QR code from the desktop app."`) - never a stack trace or raw p
 | `state` | server-side status | `state` in `playing` / `stopped` / `error` + `message` |
 | `error` | protocol or session error | `message` (human-readable), optional stable `code` |
 
+Implemented today: the client sends `offer` and `ice`; the server sends `hello`, `answer`, `ice`,
+`state`, `stats`, and `error`. `welcome`, `bye`, server-initiated `offer`, and client `state` are
+**Not yet tested** (future phases).
+
 `welcome` carries the **PC name** so the phone can confirm it is talking to the right machine; the
 receiver page shows it under the Connect button (the ADR-003 consequence: graceful "wrong/stale URL"
 guidance).
@@ -48,17 +56,18 @@ guidance).
 pair -> negotiate -> connected -> streaming -> disconnect
 ```
 
-1. **Pair.** The desktop app embeds a session token in the receiver URL and QR at display time
-   (`security.md`). The phone opens `/receiver?token=...`; on Connect it opens the WebSocket and sends
-   `hello`.
-2. **Negotiate.** The server validates the token (before any SDP/ICE or state change). Then SDP/ICE
+1. **Pair.** The server generates a pairing token at startup and embeds it in the receiver URL and QR
+   (`security.md`). The phone opens `http://<lan-ip>:8765/?token=...`; on Connect it opens the
+   WebSocket at `ws://<host>/ws?token=...`.
+2. **Negotiate.** The server validates the token (before any hello/SDP/ICE or state change). Then SDP/ICE
    exchange runs: trickled candidates flow until gathering completes on both sides.
 3. **Connected.** `connected` is reached once a usable candidate pair exists; the server starts sending
    audio.
 4. **Streaming.** The receiver plays via the `<audio>` element; periodic `state` updates and
    diagnostics travel over the same socket.
-5. **Disconnect.** Either side sends `bye` or the connection drops; the server tears down the session
-   and releases the token.
+5. **Disconnect.** Either side closes the socket or the connection drops; the server tears down the
+   session. The token is not released per session - it stays valid until the server restarts (no
+   rotation yet, `security.md`).
 
 State is server-authoritative for the media path: the server's `state` is the single source of truth
 for `playing` / `stopped` / `error`. The client's `state` reports what the receiver itself observed
@@ -82,8 +91,10 @@ All timers are relative to message receipt on each side; no clock synchronizatio
     or
   - **renegotiates** if media state was torn down: fresh `hello`, `welcome`, then a new
     offer/answer.
-- On a new pairing (new QR) the old token is invalidated; reconnecting with a stale token produces a
-  clear error telling the user to scan the current QR (`security.md`).
+- The token is generated at server start and does **not rotate per pairing yet**; a server restart
+  issues a new token and invalidates the old one. Reconnecting with a stale token produces a clear
+  error telling the user to scan the current QR (`security.md`). Per-pairing rotation is **future
+  work**.
 - A signaling drop must **not** stop audio that is already flowing - media is independent UDP - so the
   receiver keeps playing and the UI shows "control connection lost, reconnecting..." (**Not yet
   tested** - Phase 6).
@@ -100,12 +111,22 @@ All timers are relative to message receipt on each side; no clock synchronizatio
 
 ## 7. Errors
 
-Errors are JSON with `type: "error"`, a human-readable `message`, and an optional stable `code` for
-programmatic handling. Non-exhaustive taxonomy:
+Pairing failures happen before any message is sent: the server closes the WebSocket with a dedicated
+close code instead of an `error` message.
+
+| close code | meaning | guidance shown |
+|---|---|---|
+| 4001 | token missing from `?token=` | "This page needs a pairing token. Scan the QR code in AudioBridge or open the full URL it shows." |
+| 4002 | token wrong | "Pairing failed: invalid pairing token" |
+
+The receiver page shows `Pairing failed: <reason>` for these codes and does not auto-retry.
+
+Errors after pairing are JSON with `type: "error"`, a human-readable `message`, and an optional
+stable `code` for programmatic handling. Non-exhaustive taxonomy:
 
 | code | meaning | guidance shown |
 |---|---|---|
-| `invalid_token` | token missing, wrong, or expired | "Re-scan the current QR code from the desktop app." |
+| `invalid_token` | token missing, wrong, or expired | handled by close codes 4001/4002 before any message |
 | `pairing_expired` | session ended | Re-pair via a fresh QR. |
 | `offer_timeout` / `ice_timeout` | negotiation did not finish in time | Retry Connect. |
 | `device_changed` | capture restarted (`audio-pipeline.md`) | Expect a brief gap; audio resumes automatically. |

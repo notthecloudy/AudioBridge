@@ -98,6 +98,16 @@
     const connectBtn = document.getElementById('connect');
     const disconnectBtn = document.getElementById('disconnect');
 
+    // Pairing token from the URL (?token=XXX). Without it the page cannot
+    // authenticate to the signaling socket.
+    const params = new URLSearchParams(location.search);
+    const token = params.get('token');
+
+    if (!token) {
+      setStatus('This page needs a pairing token. Scan the QR code in AudioBridge or open the full URL it shows.');
+      connectBtn.disabled = true;
+    }
+
     function setStatus(text) {
       statusEl.textContent = text;
     }
@@ -118,7 +128,7 @@
       audio.play().catch(() => {});
       state.audio = audio;
 
-      const ws = new WebSocket('ws://' + location.host + '/ws');
+      const ws = new WebSocket('ws://' + location.host + '/ws?token=' + encodeURIComponent(token));
       state.ws = ws;
 
       ws.onopen = () => {
@@ -130,10 +140,16 @@
         if (typeof ev.data === 'string') handleJson(ev.data);
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         teardownPeer();
         state.ws = null;
         setConnected(false);
+        // Close codes 4001/4002 mean the pairing token was missing or wrong;
+        // show the server's reason and do not auto-retry.
+        if (ev.code === 4001 || ev.code === 4002) {
+          setStatus('Pairing failed: ' + ev.reason);
+          return;
+        }
         setStatus('disconnected');
       };
 

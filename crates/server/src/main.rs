@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use audiobridge_server::{AppState, run};
+use audiobridge_server::{pairing_url, AppState, run};
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -18,9 +18,12 @@ fn main() -> ExitCode {
 
     let port = parse_port();
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    print_urls(port);
 
-    let state = Arc::new(AppState::new());
+    let mut state = AppState::new();
+    state.port = port;
+    let state = Arc::new(state);
+    print_urls(&state);
+
     match tokio::runtime::Runtime::new() {
         Ok(rt) => match rt.block_on(run(state, addr)) {
             Ok(()) => ExitCode::SUCCESS,
@@ -73,15 +76,15 @@ fn parse_port() -> u16 {
     port
 }
 
-fn print_urls(port: u16) {
-    match local_ip_address::local_ip() {
-        Ok(ip) => {
-            println!("AudioBridge listening: http://{ip}:{port}  (http://127.0.0.1:{port} local)");
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "could not detect LAN IP");
-            println!("AudioBridge listening: http://127.0.0.1:{port}  (LAN IP detection failed)");
-        }
-    }
+fn print_urls(state: &AppState) {
+    let ip = state.lan_ip;
+    println!(
+        "AudioBridge listening: http://{ip}:{}  (http://127.0.0.1:{} local)",
+        state.port, state.port
+    );
+    println!(
+        "[INFO] Pairing URL: {}",
+        pairing_url(&ip, state.port, &state.pairing_token)
+    );
     println!("If the phone cannot connect, allow audiobridge-server through Windows Firewall (private networks).");
 }

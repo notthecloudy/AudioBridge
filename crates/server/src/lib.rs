@@ -28,7 +28,8 @@
 
 mod opus;
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -36,12 +37,15 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use audiobridge_audio::capture::compute_rms;
 use audiobridge_audio::CaptureStats;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
-use axum::response::{Html, Response};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use bytes::Bytes;
+use rand::Rng;
+use subtle::ConstantTimeEq;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rtc::ice::mdns::MulticastDnsMode;
 use rtc::media::Sample;
@@ -69,6 +73,15 @@ pub struct ActiveTrack {
 
 /// Shared server state.
 pub struct AppState {
+    /// Pairing token, generated at server start. Every `/ws` connection must
+    /// present it in the `?token=` query parameter; the receiver page and QR
+    /// code embed it in the pairing URL.
+    pub pairing_token: String,
+    /// LAN IP used in the pairing URL and QR code. Detected at startup so the
+    /// URL main.rs prints and the QR code always agree.
+    pub lan_ip: IpAddr,
+    /// Listen port, part of the pairing URL.
+    pub port: u16,
     /// Capture statistics, updated from the WASAPI data/error callbacks.
     pub stats: Arc<Mutex<CaptureStats>>,
     /// Latest stats JSON, broadcast to connected clients once per second.
@@ -88,6 +101,20 @@ pub struct AppState {
 
 impl AppState {
     pub fn new() -> Self {
+        let lan_ip = local_ip_address::local_ip().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "could not detect LAN IP; falling back to 127.0.0.1");
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        });
+        Self::with_token_and_lan_ip(generate_token(), lan_ip)
+    }
+
+    /// Construct state with a known token (used by tests) and loopback as the
+    /// LAN IP so the pairing URL is deterministic.
+    pub fn with_token(token: String) -> Self {
+        Self::with_token_and_lan_ip(token, IpAddr::V4(Ipv4Addr::LOCALHOST))
+    }
+
+    fn with_token_and_lan_ip(token: String, lan_ip: IpAddr) -> Self {
         let (stats_tx, _rx) = watch::channel(serde_json::json!({
             "type": "stats",
             "frames": 0,
@@ -97,6 +124,9 @@ impl AppState {
             "dropped": 0,
         }));
         Self {
+            pairing_token: token,
+            lan_ip,
+            port: 8765,
             stats: Arc::new(Mutex::new(CaptureStats::default())),
             stats_tx,
             dropped: Arc::new(AtomicU64::new(0)),
@@ -115,11 +145,12 @@ impl Default for AppState {
     }
 }
 
-/// Build the axum router: `GET /` serves the receiver page, `GET /ws` is the
-/// WebRTC signaling channel.
+/// Build the axum router: `GET /` serves the receiver page, `GET /qr` serves
+/// the pairing QR code, `GET /ws` is the WebRTC signaling channel.
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/qr", get(qr_handler))
         .route("/ws", get(ws_handler))
         .with_state(state)
 }
@@ -128,8 +159,50 @@ async fn index() -> Html<&'static str> {
     Html(include_str!("index.html"))
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+/// Serve an SVG QR code encoding the pairing URL. Loopback-only: the token
+/// must not be handed out to other LAN devices over plain HTTP.
+async fn qr_handler(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if !is_loopback(&addr.ip()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let url = pairing_url(&state.lan_ip, state.port, &state.pairing_token);
+    match qrcode::QrCode::new(url.as_bytes()) {
+        Ok(code) => {
+            let svg = code.render::<qrcode::render::svg::Color>().build();
+            // Embed the encoded URL as an SVG <title> so the QR's content is
+            // discoverable (and the /qr test can assert it).
+            let svg = svg.replacen("<svg", &format!("<svg><title>{url}</title>"), 1);
+            ([(header::CONTENT_TYPE, "image/svg+xml")], svg).into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "failed to generate QR code");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    // Origin check before upgrade (CSWSH protection): a mismatched origin is
+    // rejected with a plain HTTP 403, before any WebSocket frame is sent.
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if !origin_allowed(origin, host) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    // An empty token counts as missing.
+    let token = params.get("token").filter(|t| !t.is_empty()).cloned();
+    ws.on_upgrade(move |socket| handle_socket(socket, state, token))
 }
 
 /// Session guard: at most one active receiver at a time. Returns `Ok(())` if
@@ -160,9 +233,94 @@ fn clear_active_track(state: &AppState) {
     *active = None;
 }
 
+/// Generate a 10-character URL-safe pairing token (alphanumeric).
+pub fn generate_token() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut rng = rand::rng();
+    (0..10)
+        .map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char)
+        .collect()
+}
+
+/// Constant-time token comparison so a timing side channel cannot leak the
+/// token character by character.
+pub fn token_matches(expected: &str, provided: &str) -> bool {
+    expected.as_bytes().ct_eq(provided.as_bytes()).into()
+}
+
+/// Build the pairing URL from the LAN IP, port, and token. Shared by main.rs
+/// (startup print) and the `/qr` handler so both always agree.
+pub fn pairing_url(ip: &IpAddr, port: u16, token: &str) -> String {
+    let host = match ip {
+        IpAddr::V6(v6) => format!("[{v6}]"),
+        IpAddr::V4(v4) => v4.to_string(),
+    };
+    format!("http://{host}:{port}/?token={token}")
+}
+
+/// True when the peer address is a loopback address (127.0.0.1, ::1). The QR
+/// endpoint is loopback-only so the token is not served to other LAN devices.
+pub fn is_loopback(ip: &IpAddr) -> bool {
+    ip.is_loopback()
+}
+
+/// Decide whether a WebSocket `Origin` header may connect. Missing origins
+/// (curl, native clients) are allowed; otherwise the origin's host must match
+/// the request `Host` header or be a loopback host. This is the standard
+/// cross-site WebSocket hijacking (CSWSH) mitigation.
+pub fn origin_allowed(origin: Option<&str>, host: &str) -> bool {
+    let Some(origin) = origin else {
+        return true;
+    };
+    let Some(origin_host) = origin_host(origin) else {
+        return false;
+    };
+    let host = host_without_port(host);
+    origin_host == host
+        || origin_host == "localhost"
+        || origin_host == "127.0.0.1"
+        || origin_host == "::1"
+}
+
+/// Extract the host from an Origin header value ("scheme://host[:port]").
+fn origin_host(origin: &str) -> Option<&str> {
+    let rest = origin.split("://").nth(1)?;
+    Some(host_without_port(rest))
+}
+
+/// Strip the port (and IPv6 brackets) from a host string.
+fn host_without_port(host: &str) -> &str {
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(host);
+    }
+    host.split(':').next().unwrap_or(host)
+}
+
 /// Handle a single WebSocket signaling client: hello, then offer/ICE exchange,
 /// forwarding server-pushed messages (answer, ice, state, stats, error).
-async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
+async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, token: Option<String>) {
+    // Token validation happens before the hello message is sent. A missing or
+    // wrong token gets a close frame with a dedicated code so the receiver
+    // page can distinguish "pairing failed" from a normal disconnect.
+    let Some(provided) = token else {
+        let _ = socket
+            .send(Message::Close(Some(CloseFrame {
+                code: 4001,
+                reason: "missing pairing token".into(),
+            })))
+            .await;
+        return;
+    };
+    if !token_matches(&state.pairing_token, &provided) {
+        let _ = socket
+            .send(Message::Close(Some(CloseFrame {
+                code: 4002,
+                reason: "invalid pairing token".into(),
+            })))
+            .await;
+        return;
+    }
+
     let hello = serde_json::json!({
         "type": "hello",
         "sample_rate": state.sample_rate.load(Ordering::Relaxed),
@@ -667,7 +825,8 @@ pub async fn run(state: Arc<AppState>, addr: SocketAddr) -> Result<()> {
         _ = tokio::signal::ctrl_c() => {
             tracing::info!("received ctrl-c, shutting down");
         }
-        result = axum::serve(listener, router) => {
+        // ConnectInfo is required by the /qr handler (loopback check).
+        result = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()) => {
             result?;
         }
     }
@@ -685,4 +844,61 @@ pub async fn run(state: Arc<AppState>, addr: SocketAddr) -> Result<()> {
         state.dropped.load(Ordering::Relaxed),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_loopback_accepts_loopback_addresses() {
+        assert!(is_loopback(&"127.0.0.1".parse().unwrap()));
+        assert!(is_loopback(&"::1".parse().unwrap()));
+        assert!(!is_loopback(&"192.168.1.5".parse().unwrap()));
+    }
+
+    #[test]
+    fn origin_allowed_rules() {
+        // Matching host (with port on both sides) is allowed.
+        assert!(origin_allowed(Some("http://192.168.1.5:8765"), "192.168.1.5:8765"));
+        // Mismatched host is rejected.
+        assert!(!origin_allowed(Some("http://evil.example"), "192.168.1.5:8765"));
+        // Missing origin (curl, tests) is allowed.
+        assert!(origin_allowed(None, "192.168.1.5:8765"));
+        // Loopback origins are allowed even when the Host header is a LAN IP.
+        assert!(origin_allowed(Some("http://localhost:8765"), "192.168.1.5:8765"));
+        assert!(origin_allowed(Some("http://127.0.0.1:8765"), "192.168.1.5:8765"));
+        assert!(origin_allowed(Some("http://[::1]:8765"), "192.168.1.5:8765"));
+        // Malformed / opaque origins are rejected.
+        assert!(!origin_allowed(Some("null"), "192.168.1.5:8765"));
+        assert!(!origin_allowed(Some("not-a-url"), "192.168.1.5:8765"));
+    }
+
+    #[test]
+    fn token_matches_compares_correctly() {
+        assert!(token_matches("abc123", "abc123"));
+        assert!(!token_matches("abc123", "abc124"));
+        // Different lengths must not match either.
+        assert!(!token_matches("abc123", "abc"));
+    }
+
+    #[test]
+    fn generate_token_is_10_alphanumeric_chars() {
+        let token = generate_token();
+        assert_eq!(token.len(), 10);
+        assert!(token.chars().all(|c| c.is_ascii_alphanumeric()));
+    }
+
+    #[test]
+    fn pairing_url_uses_lan_ip_port_and_token() {
+        assert_eq!(
+            pairing_url(&"192.168.1.5".parse().unwrap(), 8765, "abc123"),
+            "http://192.168.1.5:8765/?token=abc123"
+        );
+        // IPv6 hosts must be bracketed.
+        assert_eq!(
+            pairing_url(&"::1".parse().unwrap(), 8765, "abc123"),
+            "http://[::1]:8765/?token=abc123"
+        );
+    }
 }

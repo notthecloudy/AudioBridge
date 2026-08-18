@@ -1,7 +1,8 @@
 # Security
 
-Status: **Not yet tested** (mechanisms specified here are Phase 3/4 work); threat-relevant research
-facts are **Verified** (`../research/safari-web-audio.md`, `../research/local-network-discovery.md`).
+Status: **Tested** (Phase 4: pairing token in URL query, loopback-only QR, origin allowlist);
+threat-relevant research facts are **Verified** (`../research/safari-web-audio.md`,
+`../research/local-network-discovery.md`).
 Related: `networking.md`, `signaling.md`, `overview.md`, `../decisions/ADR-003-device-discovery.md`.
 
 ## 1. Threat model - the LAN is not trusted
@@ -21,14 +22,21 @@ the host).
 
 ## 2. Protections
 
-### 2.1 Pairing code + session token
+### 2.1 Pairing token
 
-- At display time the desktop app generates a **session token** and embeds it in the receiver URL and
-  QR code (ADR-003; `../research/local-network-discovery.md`). Scanning the QR *is* the pairing step -
-  zero typing, and the token is never transmitted separately from the flow.
-- The token is **validated on WebSocket connect** before any SDP/ICE exchange or state change
-  (`signaling.md`). A wrong or expired token gets a human-readable rejection.
-- Tokens are single-session and rotated per pairing; a new QR invalidates the old token.
+- At server start the desktop app generates a 10-character alphanumeric **pairing token** and embeds
+  it in the receiver URL and QR code (ADR-003; `../research/local-network-discovery.md`). Scanning the
+  QR *is* the pairing step - zero typing, and the token is never transmitted separately from the flow.
+- The token travels in the URL query string: `http://<lan-ip>:8765/?token=XXX` (receiver page) and
+  `ws://<host>/ws?token=XXX` (WebSocket). The server prints the pairing URL at startup and serves the
+  same URL as a QR code at `GET /qr` (loopback-only, section 2.3).
+- The token is **validated on WebSocket connect** before any hello/SDP/ICE exchange or state change
+  (`signaling.md`), using a constant-time comparison (`subtle`). A missing token closes the socket
+  with code **4001** ("missing pairing token"); a wrong token closes with code **4002** ("invalid
+  pairing token").
+- The token is generated once at server start and stays valid for the server's lifetime. **Rotation
+  per pairing is future work** - today a server restart issues a new token and invalidates the old
+  one.
 - Trade-off: the token travels in a URL over plain HTTP. On a LAN this is comparable to a printed
   passphrase: it defends against casual interception and against anyone who does not know the current
   URL, but not against an active on-path attacker. That is accepted because the media itself is
@@ -36,20 +44,22 @@ the host).
 
 ### 2.2 Origin-header allowlist
 
-- The WebSocket endpoint checks the `Origin` header against an allowlist: the host's own origins on the
-  serving port (any LAN IP the app binds) plus `localhost`. Cross-origin connections from other web
-  pages are rejected.
+- The WebSocket endpoint checks the `Origin` header against an allowlist **before upgrading**: the
+  origin's host must match the request `Host` header, or be `localhost` / `127.0.0.1` / `::1`.
+  Missing `Origin` (curl, native clients) is allowed. Cross-origin connections from other web pages
+  are rejected with HTTP 403 before the upgrade.
 - Rationale: an attacker cannot read the token from the QR, but a malicious web page on the phone
   could otherwise open a WebSocket connection from a browser context. Origin checking is the standard
-  cross-site WebSocket hijacking mitigation.
+  cross-site WebSocket hijacking (CSWSH) mitigation.
 - Caveat: `Origin` is advisory and spoofable by non-browser clients. It complements, not replaces, the
   token.
 
 ### 2.3 Bind to LAN interfaces
 
-- The listener binds to the enumerated LAN interfaces (plus `localhost`), **not** `0.0.0.0` on every
-  adapter (`networking.md`). This keeps the service off public and guest networks unless the user
-  explicitly widens it.
+- The listener binds to `0.0.0.0` (all interfaces) so the phone can reach it on the LAN
+  (`networking.md`). The **QR endpoint is loopback-only**: `GET /qr` answers only connections whose
+  peer address is loopback (`127.0.0.1` / `::1`) and returns 403 otherwise, so the token is never
+  handed out to other LAN devices over plain HTTP.
 - Firewall: inbound TCP+UDP allowed only for the app's program path, scoped to the **private profile**
   (`networking.md`). Public/guest profiles stay blocked by default.
 
@@ -69,8 +79,8 @@ the host).
 - **Audio stays on the LAN (privacy statement):** captured system audio is encoded and sent only to
   the connected receiver. It is never written to disk, never uploaded, and never exposed to a third
   party. This is stated in the README and on the desktop UI ("Audio never leaves your network").
-- Session data (token, SDP, ICE) lives in memory only, is scoped to the session, and is dropped on
-  disconnect.
+- Session data (SDP, ICE) lives in memory only, is scoped to the session, and is dropped on
+  disconnect. The pairing token also lives in memory only and is regenerated on every server start.
 
 ## 3. Firewall rule rationale
 

@@ -1,0 +1,37 @@
+# --- Node / Next.js ---
+node_modules/
+.next/
+out/
+dist/
+build/
+*.tsbuildinfo
+next-env.d.ts
+
+# --- Rust ---
+target/
+Cargo.lock
+
+# --- .NET ---
+bin/
+obj/
+*.user
+
+# --- General ---
+*.log
+logs/
+*.tmp
+.DS_Store
+Thumbs.db
+
+# --- Env / secrets ---
+.env
+.env.local
+.env.*.local
+
+# --- Editor ---
+.vscode/
+.idea/
+*.swp
+
+# --- Coverage ---
+coverage/

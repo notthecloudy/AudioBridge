@@ -97,17 +97,28 @@ class AudioBridgeProcessor extends AudioWorkletProcessor {
     this.readPos = 0;
     this.processCalls = 0;
     this.ratio = 48000 / sampleRate;
+    this.streamChannels = 2; // set from the server hello via the config message
     this.port.onmessage = (e) => {
       if (e.data && e.data.type === 'audio') {
         this.push(new Float32Array(e.data.data));
+      } else if (e.data && e.data.type === 'config') {
+        this.streamChannels = e.data.channels;
       }
     };
   }
 
   push(data) {
-    const merged = new Float32Array(this.queue.length + data.length);
-    merged.set(this.queue, 0);
-    merged.set(data, this.queue.length);
+    // Cap the queue at 500 ms of audio, dropping the oldest frames. If the
+    // AudioContext is suspended or the renderer stalls (page backgrounded,
+    // device errors, or the same-machine feedback loop where the browser's
+    // own output is captured by WASAPI loopback), the queue would otherwise
+    // grow without bound. 500 ms is far above the jitter expected on a LAN,
+    // so this never affects normal operation.
+    const MAX_SAMPLES = 48000 * 2 * 500 / 1000; // 500 ms, stereo, 48 kHz
+    const merged = new Float32Array(Math.min(this.queue.length + data.length, MAX_SAMPLES));
+    const keep = Math.min(this.queue.length, merged.length);
+    merged.set(this.queue.subarray(this.queue.length - keep), 0);
+    merged.set(data.subarray(0, merged.length - keep), keep);
     this.queue = merged;
   }
 
@@ -172,7 +183,7 @@ class AudioBridgeProcessor extends AudioWorkletProcessor {
     if (this.processCalls % 375 === 0) {
       this.port.postMessage({
         type: 'stats',
-        bufferedFrames: channels > 0 ? this.queue.length / channels : 0
+        bufferedFrames: this.streamChannels > 0 ? this.queue.length / this.streamChannels : 0
       });
     }
     return true;
@@ -191,7 +202,8 @@ registerProcessor('audiobridge-processor', AudioBridgeProcessor);
       bufferedMs: 0,
       frames: 0,
       dropouts: 0,
-      streaming: false
+      streaming: false,
+      streamChannels: 0
     };
 
     const statusEl = document.getElementById('status');
@@ -255,6 +267,10 @@ registerProcessor('audiobridge-processor', AudioBridgeProcessor);
       }
       if (msg.type === 'hello') {
         // Record stream parameters (sample_rate, channels, chunk_frames).
+        state.streamChannels = msg.channels;
+        if (state.node) {
+          state.node.port.postMessage({ type: 'config', channels: msg.channels });
+        }
       } else if (msg.type === 'stats') {
         state.frames = msg.frames;
         state.dropouts = msg.dropouts;
@@ -282,6 +298,9 @@ registerProcessor('audiobridge-processor', AudioBridgeProcessor);
         await ctx.audioWorklet.addModule(url);
         URL.revokeObjectURL(url);
         state.node = new AudioWorkletNode(ctx, 'audiobridge-processor');
+        if (state.streamChannels) {
+          state.node.port.postMessage({ type: 'config', channels: state.streamChannels });
+        }
         state.node.port.onmessage = (e) => {
           if (e.data && e.data.type === 'stats') {
             state.bufferedMs = (e.data.bufferedFrames / 48000) * 1000;

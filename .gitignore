@@ -35,3 +35,6 @@ Thumbs.db
 
 # --- Coverage ---
 coverage/
+
+# --- Playwright MCP artifacts ---
+.playwright-mcp/

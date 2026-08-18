@@ -116,6 +116,12 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
 
     let mut rx = state.tx.subscribe();
     let chunk_frames = u64::from(state.chunk_frames.load(Ordering::Relaxed));
+    // Frames broadcast before this client subscribed can never be delivered to
+    // it (tokio broadcast receivers only see messages sent after subscribe),
+    // so exclude them from the lag computation. Without this baseline, any
+    // client connecting more than ~0.4 s after server start would instantly
+    // trip the slow-client policy.
+    let baseline = state.total_frames.load(Ordering::Relaxed);
     let mut forwarded_frames: u64 = 0;
     let mut dropped_frames: u64 = 0;
 
@@ -155,6 +161,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
                         let lag = state
                             .total_frames
                             .load(Ordering::Relaxed)
+                            .saturating_sub(baseline)
                             .saturating_sub(forwarded_frames);
                         if lag > 20_000 {
                             tracing::warn!(lag_frames = lag, "closing slow websocket client");

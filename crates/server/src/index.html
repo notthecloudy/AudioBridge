@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AudioBridge</title>
+<style>
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #111;
+    color: #ddd;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  .card {
+    background: #1c1c1e;
+    border: 1px solid #333;
+    border-radius: 12px;
+    padding: 32px;
+    width: min(420px, 90vw);
+    text-align: center;
+  }
+  h1 {
+    margin: 0 0 16px;
+    font-size: 24px;
+    letter-spacing: 0.5px;
+  }
+  #status {
+    margin: 0 0 20px;
+    font-size: 14px;
+    color: #9a9a9a;
+    min-height: 18px;
+  }
+  .buttons {
+    display: flex;
+    gap: 12px;
+    justify-content: center;
+    margin-bottom: 20px;
+  }
+  button {
+    flex: 1;
+    padding: 14px 0;
+    font-size: 16px;
+    border: none;
+    border-radius: 8px;
+    cursor: pointer;
+    color: #fff;
+    min-height: 48px;
+  }
+  #connect {
+    background: #2f6fed;
+  }
+  #connect:disabled {
+    background: #3a3a3c;
+    cursor: default;
+  }
+  #disconnect {
+    background: #b33;
+  }
+  #disconnect:disabled {
+    background: #3a3a3c;
+    cursor: default;
+  }
+  #diag {
+    margin: 0;
+    font-size: 13px;
+    color: #8a8a8a;
+    font-family: ui-monospace, Consolas, monospace;
+  }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>AudioBridge</h1>
+    <p id="status">idle</p>
+    <div class="buttons">
+      <button id="connect">Connect</button>
+      <button id="disconnect" disabled>Disconnect</button>
+    </div>
+    <p id="diag">buffered: ~0 ms | rtt: - | frames: 0 | dropouts: 0</p>
+  </div>
+  <script>
+    // AudioWorklet processor source, loaded from a Blob URL. The worklet keeps
+    // a growing queue of interleaved stereo f32 frames received over the
+    // WebSocket and plays them through the AudioContext.
+    //
+    // Prototype-only resampling: if the context sample rate differs from
+    // 48000 Hz we do simple linear interpolation between source frames.
+    const WORKLET_CODE = `
+class AudioBridgeProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.queue = new Float32Array(0);
+    this.readPos = 0;
+    this.processCalls = 0;
+    this.ratio = 48000 / sampleRate;
+    this.port.onmessage = (e) => {
+      if (e.data && e.data.type === 'audio') {
+        this.push(new Float32Array(e.data.data));
+      }
+    };
+  }
+
+  push(data) {
+    const merged = new Float32Array(this.queue.length + data.length);
+    merged.set(this.queue, 0);
+    merged.set(data, this.queue.length);
+    this.queue = merged;
+  }
+
+  consume(samples) {
+    const remaining = this.queue.length - samples;
+    if (remaining <= 0) {
+      this.queue = new Float32Array(0);
+      return;
+    }
+    const next = new Float32Array(remaining);
+    next.set(this.queue.subarray(samples));
+    this.queue = next;
+  }
+
+  process(inputs, outputs) {
+    const output = outputs[0];
+    if (!output || output.length === 0) return true;
+    const channels = output.length;
+    const frames = output[0].length;
+    this.processCalls++;
+
+    if (sampleRate === 48000) {
+      if (this.queue.length >= frames * channels) {
+        for (let ch = 0; ch < channels; ch++) {
+          const out = output[ch];
+          for (let i = 0; i < frames; i++) {
+            out[i] = this.queue[i * channels + ch];
+          }
+        }
+        this.consume(frames * channels);
+      } else {
+        // Queue exhausted: the system is silent, output silence.
+        for (let ch = 0; ch < channels; ch++) output[ch].fill(0);
+      }
+    } else {
+      // Prototype-only linear interpolation resampling from 48000 Hz to the
+      // context sample rate. The queue holds interleaved stereo at 48 kHz.
+      const needed = Math.ceil(this.readPos + frames * this.ratio) + 1;
+      if (this.queue.length >= needed * channels) {
+        for (let i = 0; i < frames; i++) {
+          const srcPos = this.readPos;
+          const i0 = Math.floor(srcPos);
+          const frac = srcPos - i0;
+          const i1 = i0 + 1;
+          for (let ch = 0; ch < channels; ch++) {
+            const a = this.queue[i0 * channels + ch];
+            const b = this.queue[i1 * channels + ch];
+            output[ch][i] = a + (b - a) * frac;
+          }
+          this.readPos += this.ratio;
+        }
+        const consumed = Math.floor(this.readPos);
+        this.consume(consumed * channels);
+        this.readPos -= consumed;
+      } else {
+        for (let ch = 0; ch < channels; ch++) output[ch].fill(0);
+      }
+    }
+
+    // Every 375 process calls (~1 s at 128-frame blocks) report how many
+    // frames are queued but not yet played.
+    if (this.processCalls % 375 === 0) {
+      this.port.postMessage({
+        type: 'stats',
+        bufferedFrames: channels > 0 ? this.queue.length / channels : 0
+      });
+    }
+    return true;
+  }
+}
+
+registerProcessor('audiobridge-processor', AudioBridgeProcessor);
+`;
+
+    const state = {
+      ws: null,
+      ctx: null,
+      node: null,
+      pingTimer: null,
+      rtt: null,
+      bufferedMs: 0,
+      frames: 0,
+      dropouts: 0,
+      streaming: false
+    };
+
+    const statusEl = document.getElementById('status');
+    const diagEl = document.getElementById('diag');
+    const connectBtn = document.getElementById('connect');
+    const disconnectBtn = document.getElementById('disconnect');
+
+    function setStatus(text) {
+      statusEl.textContent = text;
+    }
+
+    function setConnected(connected) {
+      connectBtn.disabled = connected;
+      disconnectBtn.disabled = !connected;
+    }
+
+    function connect() {
+      if (state.ws) return;
+      setStatus('connecting');
+      setConnected(true);
+
+      const ws = new WebSocket('ws://' + location.host + '/ws');
+      ws.binaryType = 'arraybuffer';
+      state.ws = ws;
+
+      ws.onopen = () => {
+        setStatus('connected');
+        startAudio();
+        startPing();
+      };
+
+      ws.onmessage = (ev) => {
+        if (typeof ev.data === 'string') {
+          handleJson(ev.data);
+        } else {
+          handleAudio(ev.data);
+        }
+      };
+
+      ws.onclose = (ev) => {
+        stopPing();
+        stopAudio();
+        state.ws = null;
+        state.streaming = false;
+        setConnected(false);
+        setStatus('disconnected' + (ev.reason ? ': ' + ev.reason : ''));
+      };
+
+      ws.onerror = () => {
+        setStatus('error: websocket error');
+      };
+    }
+
+    function handleJson(text) {
+      let msg;
+      try {
+        msg = JSON.parse(text);
+      } catch (e) {
+        setStatus('error: bad json from server');
+        return;
+      }
+      if (msg.type === 'hello') {
+        // Record stream parameters (sample_rate, channels, chunk_frames).
+      } else if (msg.type === 'stats') {
+        state.frames = msg.frames;
+        state.dropouts = msg.dropouts;
+      } else if (msg.type === 'pong') {
+        state.rtt = Math.max(0, performance.now() - msg.t);
+      }
+    }
+
+    function handleAudio(data) {
+      if (!state.streaming) {
+        state.streaming = true;
+        setStatus('streaming');
+      }
+      if (state.node) {
+        state.node.port.postMessage({ type: 'audio', data: data }, [data]);
+      }
+    }
+
+    async function startAudio() {
+      try {
+        const ctx = new AudioContext({ sampleRate: 48000 });
+        state.ctx = ctx;
+        const blob = new Blob([WORKLET_CODE], { type: 'application/javascript' });
+        const url = URL.createObjectURL(blob);
+        await ctx.audioWorklet.addModule(url);
+        URL.revokeObjectURL(url);
+        state.node = new AudioWorkletNode(ctx, 'audiobridge-processor');
+        state.node.port.onmessage = (e) => {
+          if (e.data && e.data.type === 'stats') {
+            state.bufferedMs = (e.data.bufferedFrames / 48000) * 1000;
+          }
+        };
+        state.node.connect(ctx.destination);
+        if (ctx.state === 'suspended') {
+          ctx.resume().catch(() => {});
+        }
+      } catch (err) {
+        setStatus('error: ' + err.message);
+      }
+    }
+
+    function stopAudio() {
+      if (state.node) {
+        try { state.node.disconnect(); } catch (e) { /* ignore */ }
+        state.node = null;
+      }
+      if (state.ctx) {
+        state.ctx.close().catch(() => {});
+        state.ctx = null;
+      }
+      state.bufferedMs = 0;
+    }
+
+    function startPing() {
+      stopPing();
+      state.pingTimer = setInterval(() => {
+        if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+          state.ws.send(JSON.stringify({ type: 'ping', t: performance.now() }));
+        }
+      }, 2000);
+    }
+
+    function stopPing() {
+      if (state.pingTimer) {
+        clearInterval(state.pingTimer);
+        state.pingTimer = null;
+      }
+    }
+
+    function disconnect() {
+      stopPing();
+      if (state.ws) {
+        state.ws.onclose = null;
+        state.ws.close();
+        state.ws = null;
+      }
+      stopAudio();
+      state.streaming = false;
+      setConnected(false);
+      setStatus('idle');
+    }
+
+    connectBtn.addEventListener('click', connect);
+    disconnectBtn.addEventListener('click', disconnect);
+
+    // Diagnostics line, updated once per second.
+    setInterval(() => {
+      const rtt = state.rtt === null ? '-' : Math.round(state.rtt) + ' ms';
+      diagEl.textContent =
+        'buffered: ~' + Math.round(state.bufferedMs) + ' ms | rtt: ' + rtt +
+        ' | frames: ' + state.frames + ' | dropouts: ' + state.dropouts;
+    }, 1000);
+  </script>
+</body>
+</html>

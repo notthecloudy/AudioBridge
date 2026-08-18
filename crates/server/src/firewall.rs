@@ -22,7 +22,13 @@ const RULE_NAME: &str = "AudioBridge";
 #[cfg(windows)]
 pub fn rule_exists() -> bool {
     Command::new("netsh")
-        .args(["advfirewall", "firewall", "show", "rule", "name=AudioBridge"])
+        .args([
+            "advfirewall",
+            "firewall",
+            "show",
+            "rule",
+            "name=AudioBridge",
+        ])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -41,7 +47,10 @@ pub fn rule_exists() -> bool {
 /// process reported success.
 #[cfg(windows)]
 pub fn install_rule() -> bool {
-    let Some(exe) = std::env::current_exe().ok().map(|p| p.to_string_lossy().to_string()) else {
+    let Some(exe) = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string())
+    else {
         return false;
     };
     // The program path is double-quoted inside the single-quoted PowerShell
@@ -61,7 +70,9 @@ pub fn install_rule() -> bool {
 /// [`install_rule`]; returns whether the elevated process reported success.
 #[cfg(windows)]
 pub fn remove_rule() -> bool {
-    elevated_netsh(&format!("advfirewall firewall delete rule name={RULE_NAME}"))
+    elevated_netsh(&format!(
+        "advfirewall firewall delete rule name={RULE_NAME}"
+    ))
 }
 
 #[cfg(not(windows))]

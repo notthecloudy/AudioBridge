@@ -6,7 +6,7 @@ export type ServerMessage =
       chunk_frames: number
       buffer_ms: number
       ptime: 20 | 10
-      mode: 'stable' | 'low_latency'
+      mode: 'stable' | 'low_latency' | 'ultra'
     }
   | { type: 'answer'; sdp: string }
   | { type: 'ice'; candidate: RTCIceCandidateInit | null }

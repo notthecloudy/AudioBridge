@@ -14,7 +14,7 @@
 
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use rust_embed::RustEmbed;
 
@@ -130,5 +130,88 @@ mod tests {
         // name is content-hashed by Next.js, so look for any entry.
         let has_static = WebAssets::iter().any(|p| p.starts_with("_next/static/"));
         assert!(has_static, "expected at least one _next/static asset");
+    }
+
+    #[test]
+    fn embedded_js_asset_has_javascript_mimetype() {
+        let js = WebAssets::iter()
+            .find(|p| p.ends_with(".js"))
+            .expect("no .js asset embedded");
+        let file = WebAssets::get(&js).unwrap();
+        let mime = file.metadata.mimetype();
+        assert!(
+            mime == "text/javascript" || mime == "application/javascript",
+            "unexpected mimetype for {js}: {mime}"
+        );
+    }
+
+    #[test]
+    fn embedded_css_asset_has_css_mimetype() {
+        let css = WebAssets::iter()
+            .find(|p| p.ends_with(".css"))
+            .expect("no .css asset embedded");
+        let file = WebAssets::get(&css).unwrap();
+        assert_eq!(file.metadata.mimetype(), "text/css");
+    }
+
+    #[test]
+    fn serve_embedded_index_has_html_and_no_cache() {
+        let resp = serve_embedded("index.html");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "text/html");
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-cache");
+    }
+
+    #[test]
+    fn serve_embedded_static_asset_is_immutable() {
+        let asset = WebAssets::iter()
+            .find(|p| p.starts_with("_next/static/"))
+            .expect("no _next/static asset embedded");
+        let resp = serve_embedded(&asset);
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+    }
+
+    #[tokio::test]
+    async fn embedded_handler_unknown_path_falls_back_to_index() {
+        let req = Request::builder()
+            .uri("/some/unknown/route")
+            .body(Body::empty())
+            .unwrap();
+        let resp = embedded_handler(req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "text/html");
+    }
+
+    #[tokio::test]
+    async fn embedded_handler_missing_next_static_falls_back_to_index() {
+        let req = Request::builder()
+            .uri("/_next/static/definitely-missing.js")
+            .body(Body::empty())
+            .unwrap();
+        let resp = embedded_handler(req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "text/html");
+    }
+
+    #[tokio::test]
+    async fn embedded_handler_traversal_returns_404() {
+        for path in [
+            "/../secret",
+            "/a/../b",
+            "/..\\secret",
+            "/_next\\static\\x.js",
+        ] {
+            let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+            let resp = embedded_handler(req).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "path {path} should be 404"
+            );
+        }
     }
 }

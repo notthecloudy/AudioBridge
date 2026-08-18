@@ -20,3 +20,13 @@ export function fmtChannels(n: number): string {
 export function fmtLevel(v: number): string {
   return v.toFixed(3)
 }
+
+const MODE_LABELS = {
+  stable: 'Stable',
+  low_latency: 'Low Latency',
+  ultra: 'Ultra',
+} as const
+
+export function fmtMode(mode: keyof typeof MODE_LABELS): string {
+  return MODE_LABELS[mode]
+}

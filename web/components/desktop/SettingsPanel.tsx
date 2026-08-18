@@ -6,9 +6,15 @@ import { Toggle } from '@/components/ui/Toggle'
 import { cn } from '@/lib/cn'
 import { postSettings } from '@/lib/api'
 import { getTheme, setTheme, type ThemePreference } from '@/lib/theme'
-import type { Settings as ServerSettings, Status } from '@/lib/api'
+import type { AudioMode, Settings as ServerSettings, Status } from '@/lib/api'
 
 const THEME_OPTIONS: ThemePreference[] = ['dark', 'light', 'system']
+
+const MODE_OPTIONS: Array<{ value: AudioMode; label: string }> = [
+  { value: 'stable', label: 'Stable' },
+  { value: 'low_latency', label: 'Low Latency' },
+  { value: 'ultra', label: 'Ultra' },
+]
 
 interface SettingsPanelProps {
   status: Status | null
@@ -18,6 +24,8 @@ export function SettingsPanel({ status }: SettingsPanelProps) {
   const [settings, setSettings] = useState<ServerSettings | null>(status?.settings ?? null)
   const [theme, setThemePref] = useState<ThemePreference>(() => getTheme())
   const pendingRef = useRef(false)
+
+  const mode = settings?.mode ?? (settings?.low_latency ? 'low_latency' : 'stable')
 
   useEffect(() => {
     if (status?.settings && !pendingRef.current) setSettings(status.settings)
@@ -54,12 +62,23 @@ export function SettingsPanel({ status }: SettingsPanelProps) {
         <div className="mt-8">
           <h2 className="text-[12px] font-semibold uppercase tracking-[0.12em] text-dim">Audio</h2>
           <div className="mt-2 divide-y divide-line rounded-lg border border-line bg-panel px-5">
-            <Field title="Low Latency Mode" description="Reduce buffering for lower delay">
-              <Toggle
-                checked={settings?.low_latency ?? false}
-                onChange={(v) => void update({ low_latency: v })}
-                label="Low Latency Mode"
-              />
+            <Field title="Mode" description="Trade-off between delay and bitrate">
+              <div className="flex overflow-hidden rounded-md border border-line">
+                {MODE_OPTIONS.map((option) => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    aria-pressed={mode === option.value}
+                    onClick={() => void update({ mode: option.value })}
+                    className={cn(
+                      'h-8 px-3 text-[13px] transition-colors duration-100',
+                      mode === option.value ? 'bg-ink text-canvas' : 'text-sub hover:text-ink',
+                    )}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
             </Field>
           </div>
 

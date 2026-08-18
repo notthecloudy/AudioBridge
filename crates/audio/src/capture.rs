@@ -85,9 +85,9 @@ impl Error for CaptureError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             CaptureError::NoOutputDevice => None,
-            CaptureError::BuildStream(e)
-            | CaptureError::Play(e)
-            | CaptureError::Stream(e) => Some(e),
+            CaptureError::BuildStream(e) | CaptureError::Play(e) | CaptureError::Stream(e) => {
+                Some(e)
+            }
         }
     }
 }
@@ -282,4 +282,71 @@ mod tests {
         assert!(!detect_dropout(0, 0)); // both empty: no gap
         assert!(!detect_dropout(0, 480)); // first callback: no gap
     }
+
+    #[test]
+    fn detect_dropout_boundaries() {
+        // Exactly 4x the previous callback is NOT a gap; 4x + 1 is.
+        assert!(!detect_dropout(480, 1920));
+        assert!(detect_dropout(480, 1921));
+        // A first callback (prev == 0) is never a gap, no matter how large.
+        assert!(!detect_dropout(0, 100_000));
+        // A stall after data is a gap.
+        assert!(detect_dropout(480, 0));
+    }
+
+    #[test]
+    fn compute_rms_sine_wave_amplitude() {
+        // A full-period sine at amplitude A has RMS = A / sqrt(2). Generate
+        // synthetic buffers sized as 10 ms chunks at two common sample rates
+        // (441 samples at 44.1 kHz, 960 samples at 96 kHz) with an integer
+        // number of periods so the discrete RMS is exact.
+        for (len, periods) in [(441usize, 3usize), (960, 5)] {
+            let samples: Vec<f32> = (0..len)
+                .map(|i| {
+                    let phase = 2.0 * std::f32::consts::PI * periods as f32 * i as f32 / len as f32;
+                    phase.sin()
+                })
+                .collect();
+            let expected = 1.0 / std::f32::consts::SQRT_2;
+            let rms = compute_rms(&samples);
+            assert!(
+                (rms - expected).abs() < 1e-3,
+                "len {len}: expected {expected}, got {rms}"
+            );
+        }
+    }
+
+    #[test]
+    fn compute_rms_dc_and_mixed_values() {
+        // A constant DC signal: RMS equals the amplitude.
+        assert!((compute_rms(&[0.5; 480]) - 0.5).abs() < 1e-6);
+        // Mixed values: sum_sq = 0 + 0 + 9 + 16 = 25, mean = 6.25, rms = 2.5.
+        assert!((compute_rms(&[0.0, 0.0, 3.0, 4.0]) - 2.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn capture_config_defaults() {
+        let config = CaptureConfig::default();
+        assert_eq!(config.sample_rate, 48_000);
+        assert_eq!(config.channels, 2);
+        assert_eq!(config.buffer_ms, 10);
+    }
+
+    #[test]
+    fn capture_stats_defaults_are_zero() {
+        let stats = CaptureStats::default();
+        assert_eq!(stats.frames, 0);
+        assert_eq!(stats.last_frame_frames, 0);
+        assert_eq!(stats.peak_rms, 0.0);
+        assert_eq!(stats.recent_rms, 0.0);
+        assert_eq!(stats.dropouts, 0);
+    }
+
+    // Note: the task brief mentioned resampler paths (rubato `FftFixedIn` at
+    // 44.1/96 kHz input). This crate has no resampler — capture uses the
+    // device mix format as-is and the server's encode task requires 48 kHz —
+    // so the synthetic buffers above are sized as 10 ms chunks at 44.1 kHz
+    // (441) and 96 kHz (960) to exercise the pure functions with realistic
+    // frame sizes. Device-change restart logic lives in the server crate's
+    // capture thread and is not testable without hardware.
 }

@@ -1,10 +1,12 @@
+export type AudioMode = 'stable' | 'low_latency' | 'ultra'
+
 export interface AudioInfo {
   sample_rate: number
   channels: number
   chunk_frames: number
   codec: 'Opus'
   bitrate: number
-  mode: 'stable' | 'low_latency'
+  mode: AudioMode
 }
 
 export interface Stats {
@@ -15,13 +17,23 @@ export interface Stats {
   dropped: number
 }
 
+export interface LatencyBreakdown {
+  capture_ms: number | null
+  network_ms: number | null
+  receiver_ms: number | null
+  total_ms: number | null
+}
+
 export interface ConnectedDevice {
   device: string
   latency_ms?: number | null
+  latency_breakdown?: LatencyBreakdown | null
 }
 
 export interface Settings {
-  low_latency: boolean
+  mode: AudioMode
+  /** Legacy field — kept for older servers; prefer `mode`. */
+  low_latency?: boolean
   launch_at_startup: boolean
 }
 
@@ -46,6 +58,8 @@ export interface PublicState {
 }
 
 export interface SettingsUpdate {
+  mode?: AudioMode
+  /** Legacy field — the server still accepts it. */
   low_latency?: boolean
   launch_at_startup?: boolean
 }

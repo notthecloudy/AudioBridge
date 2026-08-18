@@ -22,9 +22,10 @@
 //! `Vec<f32>` and `try_send`s it into a bounded `tokio::sync::mpsc` channel;
 //! on a full channel the chunk is dropped and a counter is incremented. The
 //! encode task drains the channel, buffers two 10 ms chunks into one 20 ms
-//! stereo frame (stable mode) or encodes each 10 ms chunk as a 10 ms frame
-//! (low-latency mode), encodes it with Opus (48 kHz, 128 kbps stable / 96 kbps
-//! low-latency, inband FEC in stable mode), and writes the encoded frame to
+//! stereo frame (stable mode), encodes each 10 ms chunk as a 10 ms frame
+//! (low-latency mode), or splits each 10 ms chunk into two 5 ms frames (ultra
+//! mode), encodes it with Opus (48 kHz, 128 kbps stable / 96 kbps low-latency /
+//! 64 kbps ultra, inband FEC in stable mode), and writes the encoded frame to
 //! the active `TrackLocalStaticSample`, which packetizes it into RTP.
 //!
 //! # Reliability
@@ -39,26 +40,26 @@ mod embedded;
 pub mod firewall;
 mod opus;
 
+use opus::Mode;
+
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Context, Result};
-use audiobridge_audio::capture::compute_rms;
+use anyhow::{Context, Result, anyhow};
 use audiobridge_audio::CaptureStats;
+use audiobridge_audio::capture::compute_rms;
+use axum::Router;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Json, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::Router;
-use tower_http::services::{ServeDir, ServeFile};
 use bytes::Bytes;
-use rand::Rng;
-use subtle::ConstantTimeEq;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use rand::Rng;
 use rtc::ice::mdns::MulticastDnsMode;
 use rtc::media::Sample;
 use rtc::peer_connection::configuration::media_engine::MIME_TYPE_OPUS;
@@ -66,14 +67,16 @@ use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
     RtpCodecKind,
 };
+use subtle::ConstantTimeEq;
 use tokio::sync::watch;
-use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
-use webrtc::media_stream::track_local::TrackLocal;
+use tower_http::services::{ServeDir, ServeFile};
 use webrtc::media_stream::MediaStreamTrack;
+use webrtc::media_stream::track_local::TrackLocal;
+use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
     RTCConfigurationBuilder, RTCIceCandidateInit, RTCPeerConnectionIceEvent,
-    RTCPeerConnectionState, RTCSessionDescription, SettingEngine,
+    RTCPeerConnectionState, RTCSessionDescription, RTCStatsReport, SettingEngine, StatsSelector,
 };
 
 /// The track currently being fed encoded audio, if a receiver is connected.
@@ -135,9 +138,17 @@ pub struct AppState {
     /// Round-trip latency of the connected receiver in milliseconds, reported
     /// via the `latency` WebSocket message. Exposed through `/api/status`.
     pub connected_latency: Arc<Mutex<Option<u32>>>,
-    /// Low-latency mode flag: 10 ms frames at 96 kbps instead of 20 ms frames
-    /// at 128 kbps. Toggled by `POST /api/settings`; the encode task reacts.
-    pub low_latency: Arc<AtomicBool>,
+    /// Audio encoding mode: 0=stable (20 ms frames, 128 kbps), 1=low_latency
+    /// (10 ms frames, 96 kbps), 2=ultra (5 ms frames, 64 kbps). Toggled by
+    /// `POST /api/settings`; the encode task reacts.
+    pub mode: Arc<AtomicU8>,
+    /// Rolling capture+encode latency in milliseconds: chunk arrival in the
+    /// encode task to the encoded frame(s) being handed to the sender. `None`
+    /// while no receiver is connected.
+    pub capture_ms: Arc<Mutex<Option<f64>>>,
+    /// One-way network latency (RTT/2) in milliseconds, polled from the peer's
+    /// ICE candidate-pair stats. `None` while no receiver is connected.
+    pub network_ms: Arc<Mutex<Option<f64>>>,
     /// Sender half of the control channel to the active receiver socket. Set
     /// when a session is acquired (after token validation), cleared on
     /// teardown. `/api/volume` and `/api/disconnect` push messages through it.
@@ -188,7 +199,9 @@ impl AppState {
             active_session: Arc::new(Mutex::new(None)),
             connected_device: Arc::new(Mutex::new(None)),
             connected_latency: Arc::new(Mutex::new(None)),
-            low_latency: Arc::new(AtomicBool::new(false)),
+            mode: Arc::new(AtomicU8::new(0)),
+            capture_ms: Arc::new(Mutex::new(None)),
+            network_ms: Arc::new(Mutex::new(None)),
             control_tx: Arc::new(Mutex::new(None)),
             launch_at_startup: Arc::new(AtomicBool::new(read_launch_at_startup())),
             heartbeat: Arc::new(Mutex::new(HeartbeatConfig::default())),
@@ -201,8 +214,8 @@ impl AppState {
 fn read_launch_at_startup() -> bool {
     #[cfg(windows)]
     {
-        use winreg::enums::HKEY_CURRENT_USER;
         use winreg::RegKey;
+        use winreg::enums::HKEY_CURRENT_USER;
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         match hkcu.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run") {
             Ok(key) => match key.get_value::<String, _>("AudioBridge") {
@@ -232,10 +245,11 @@ fn read_launch_at_startup() -> bool {
 /// starts with Windows. Only supported on Windows.
 #[cfg(windows)]
 fn set_launch_at_startup(enabled: bool) -> Result<()> {
-    use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let (key, _disposition) = hkcu.create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")?;
+    let (key, _disposition) =
+        hkcu.create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")?;
     if enabled {
         let exe = std::env::current_exe()?;
         key.set_value("AudioBridge", &exe.to_string_lossy().to_string())?;
@@ -326,7 +340,8 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<serde_json::Value
     }))
 }
 
-/// `POST /api/settings` — toggle low-latency mode and/or launch-at-startup.
+/// `POST /api/settings` — set the audio mode (legacy `low_latency` bool or new
+/// `mode` string; `mode` wins when both are present) and/or launch-at-startup.
 /// Loopback-only.
 async fn api_settings(
     State(state): State<Arc<AppState>>,
@@ -336,8 +351,8 @@ async fn api_settings(
     if let Some(resp) = loopback_or_forbidden(&addr) {
         return resp;
     }
-    if let Some(low_latency) = body.get("low_latency").and_then(|v| v.as_bool()) {
-        state.low_latency.store(low_latency, Ordering::Relaxed);
+    if let Some(mode) = mode_from_settings(&body) {
+        state.mode.store(mode as u8, Ordering::Relaxed);
     }
     if let Some(launch_at_startup) = body.get("launch_at_startup").and_then(|v| v.as_bool()) {
         match set_launch_at_startup(launch_at_startup) {
@@ -369,7 +384,12 @@ async fn api_disconnect(
     if let Some(resp) = loopback_or_forbidden(&addr) {
         return resp;
     }
-    if let Some(tx) = state.control_tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+    if let Some(tx) = state
+        .control_tx
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
         let _ = tx.send(serde_json::json!({ "type": "disconnect" }));
     }
     Json(serde_json::json!({ "ok": true })).into_response()
@@ -399,7 +419,12 @@ async fn api_volume(
         )
             .into_response();
     }
-    if let Some(tx) = state.control_tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+    if let Some(tx) = state
+        .control_tx
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
         let _ = tx.send(serde_json::json!({ "type": "volume", "value": volume }));
     }
     Json(serde_json::json!({ "ok": true })).into_response()
@@ -407,20 +432,25 @@ async fn api_volume(
 
 /// The `audio` object shared by `/api/status` and `/api/state`.
 fn audio_json(state: &AppState) -> serde_json::Value {
-    let low_latency = state.low_latency.load(Ordering::Relaxed);
+    let mode = Mode::from_u8(state.mode.load(Ordering::Relaxed));
     serde_json::json!({
         "sample_rate": state.sample_rate.load(Ordering::Relaxed),
         "channels": state.channels.load(Ordering::Relaxed),
         "chunk_frames": state.chunk_frames.load(Ordering::Relaxed),
         "codec": "Opus",
-        "bitrate": if low_latency { 96000 } else { 128000 },
-        "mode": if low_latency { "low_latency" } else { "stable" },
+        "bitrate": mode.bitrate(),
+        "ptime": mode.ptime_ms(),
+        "mode": mode.name(),
     })
 }
 
 /// The `stats` object shared by `/api/status` and `/api/state`.
 fn stats_json(state: &AppState) -> serde_json::Value {
-    let stats = state.stats.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let stats = state
+        .stats
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     serde_json::json!({
         "frames": stats.frames,
         "rms": stats.recent_rms,
@@ -453,9 +483,45 @@ fn connected_json(state: &AppState) -> Option<serde_json::Value> {
 /// The `settings` object (token-free) used by `/api/status` and
 /// `/api/settings` responses.
 fn settings_json(state: &AppState) -> serde_json::Value {
+    let mode = Mode::from_u8(state.mode.load(Ordering::Relaxed));
     serde_json::json!({
-        "low_latency": state.low_latency.load(Ordering::Relaxed),
+        "low_latency": mode != Mode::Stable,
+        "mode": mode.name(),
+        "ptime": mode.ptime_ms(),
+        "bitrate": mode.bitrate(),
         "launch_at_startup": state.launch_at_startup.load(Ordering::Relaxed),
+    })
+}
+
+/// The `latency_breakdown` object for `/api/status`: capture, network, and
+/// receiver latency in milliseconds. All fields are `null` while no receiver
+/// is connected. `total_ms` is the receiver-reported latency; `receiver_ms` is
+/// derived as `total − capture − network`, clamped to ≥ 0.
+fn latency_breakdown_json(state: &AppState) -> serde_json::Value {
+    let Some(total_ms) = *state
+        .connected_latency
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+    else {
+        return serde_json::json!({
+            "capture_ms": null,
+            "network_ms": null,
+            "receiver_ms": null,
+            "total_ms": null,
+        });
+    };
+    let capture_ms = *state.capture_ms.lock().unwrap_or_else(|e| e.into_inner());
+    let network_ms = *state.network_ms.lock().unwrap_or_else(|e| e.into_inner());
+    let total_ms = f64::from(total_ms);
+    let receiver_ms = match (capture_ms, network_ms) {
+        (Some(capture), Some(network)) => Some((total_ms - capture - network).max(0.0)),
+        _ => None,
+    };
+    serde_json::json!({
+        "capture_ms": capture_ms,
+        "network_ms": network_ms,
+        "receiver_ms": receiver_ms,
+        "total_ms": total_ms,
     })
 }
 
@@ -471,6 +537,7 @@ fn status_json(state: &AppState) -> serde_json::Value {
         "audio": audio_json(state),
         "stats": stats_json(state),
         "connected": connected_json(state),
+        "latency_breakdown": latency_breakdown_json(state),
         "settings": settings_json(state),
     })
 }
@@ -525,7 +592,10 @@ async fn ws_handler(
 /// the session can be acquired, or an error message if another receiver is
 /// already connected.
 pub fn try_acquire_session(state: &AppState) -> Result<(), String> {
-    let mut session = state.active_session.lock().unwrap_or_else(|e| e.into_inner());
+    let mut session = state
+        .active_session
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if session.is_some() {
         return Err("another receiver is connected".to_string());
     }
@@ -535,7 +605,10 @@ pub fn try_acquire_session(state: &AppState) -> Result<(), String> {
 
 /// Release the session guard (on WS close or failed peer creation).
 pub fn release_session(state: &AppState) {
-    let mut session = state.active_session.lock().unwrap_or_else(|e| e.into_inner());
+    let mut session = state
+        .active_session
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     *session = None;
 }
 
@@ -667,8 +740,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, token: Optio
     // The control channel lets the loopback HTTP API (`/api/volume`,
     // `/api/disconnect`) push messages to this socket. The sender lives in
     // `state.control_tx` and is cleared on teardown.
-    let (control_tx, mut control_rx) =
-        tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
     *state.control_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(control_tx);
 
     // Heartbeat: ping every `ping_interval`; if no pong arrives within
@@ -684,17 +756,26 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, token: Optio
     heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_pong = tokio::time::Instant::now();
 
-    let low_latency = state.low_latency.load(Ordering::Relaxed);
+    // Poll the peer's ICE candidate-pair stats once per second to derive the
+    // one-way network latency (RTT/2) for the `/api/status` breakdown.
+    let mut network_stats_tick = tokio::time::interval(Duration::from_secs(1));
+    network_stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let mode = Mode::from_u8(state.mode.load(Ordering::Relaxed));
     let hello = serde_json::json!({
         "type": "hello",
         "sample_rate": state.sample_rate.load(Ordering::Relaxed),
         "channels": state.channels.load(Ordering::Relaxed),
         "chunk_frames": state.chunk_frames.load(Ordering::Relaxed),
         "buffer_ms": 10,
-        "ptime": if low_latency { 10 } else { 20 },
-        "mode": if low_latency { "low_latency" } else { "stable" },
+        "ptime": mode.ptime_ms(),
+        "mode": mode.name(),
     });
-    if socket.send(Message::Text(hello.to_string().into())).await.is_err() {
+    if socket
+        .send(Message::Text(hello.to_string().into()))
+        .await
+        .is_err()
+    {
         return;
     }
 
@@ -848,6 +929,13 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, token: Optio
                     break;
                 }
             }
+            _ = network_stats_tick.tick() => {
+                if let Some(pc) = &peer {
+                    let report = pc.get_stats(Instant::now(), StatsSelector::None).await;
+                    let one_way_ms = network_ms_from_stats(&report);
+                    *state.network_ms.lock().unwrap_or_else(|e| e.into_inner()) = one_way_ms;
+                }
+            }
         }
     }
 
@@ -867,6 +955,8 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, token: Optio
         .connected_latency
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
+    *state.network_ms.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *state.capture_ms.lock().unwrap_or_else(|e| e.into_inner()) = None;
     tracing::debug!("websocket client disconnected");
 }
 
@@ -875,7 +965,10 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, token: Optio
 fn parse_ice_candidate(value: &serde_json::Value) -> Option<RTCIceCandidateInit> {
     Some(RTCIceCandidateInit {
         candidate: value.get("candidate")?.as_str()?.to_owned(),
-        sdp_mid: value.get("sdpMid").and_then(|v| v.as_str()).map(str::to_owned),
+        sdp_mid: value
+            .get("sdpMid")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
         sdp_mline_index: value
             .get("sdpMLineIndex")
             .and_then(|v| v.as_u64())
@@ -984,7 +1077,8 @@ async fn create_peer(
                 ..Default::default()
             }],
         ))?);
-        pc.add_track(Arc::clone(&track) as Arc<dyn TrackLocal>).await?;
+        pc.add_track(Arc::clone(&track) as Arc<dyn TrackLocal>)
+            .await?;
 
         let offer = RTCSessionDescription::offer(offer_sdp)?;
         pc.set_remote_description(offer).await?;
@@ -1144,9 +1238,7 @@ fn build_capture_stream(
     state
         .channels
         .store(stream_config.channels as u32, Ordering::Relaxed);
-    state
-        .chunk_frames
-        .store(chunk_frames, Ordering::Relaxed);
+    state.chunk_frames.store(chunk_frames, Ordering::Relaxed);
 
     tracing::info!(
         device = %device_description,
@@ -1195,15 +1287,19 @@ fn build_capture_stream(
 
 /// Drain the chunk channel and encode Opus frames into the active track. In
 /// stable mode two 10 ms chunks are buffered into one 20 ms frame; in
-/// low-latency mode each 10 ms chunk is encoded as its own 10 ms frame. The
-/// mode is read from `state.low_latency` every loop iteration; on a change the
-/// encoder is reconfigured and any partial frame is dropped. If the channel is
-/// empty for more than a second (WASAPI delivers nothing during silence), the
+/// low-latency mode each 10 ms chunk is encoded as its own 10 ms frame; in
+/// ultra mode each 10 ms chunk is split into two 5 ms frames. The mode is read
+/// from `state.mode` every loop iteration; on a change the encoder is
+/// reconfigured and any partial frame is dropped. If the channel is empty for
+/// more than a second (WASAPI delivers nothing during silence), the
 /// partial-frame buffer is reset.
 async fn encode_task(mut rx: tokio::sync::mpsc::Receiver<Vec<f32>>, state: Arc<AppState>) {
     let sample_rate = state.sample_rate.load(Ordering::Relaxed);
     if sample_rate != 48_000 {
-        tracing::error!(sample_rate, "opus encoding requires a 48 kHz capture stream");
+        tracing::error!(
+            sample_rate,
+            "opus encoding requires a 48 kHz capture stream"
+        );
         return;
     }
     let mut enc = match opus::OpusEncoder::new() {
@@ -1214,29 +1310,21 @@ async fn encode_task(mut rx: tokio::sync::mpsc::Receiver<Vec<f32>>, state: Arc<A
         }
     };
 
-    // One 20 ms frame at 48 kHz stereo: 960 samples per channel, interleaved.
-    const STABLE_FRAME_SAMPLES: usize = 960 * 2;
-    // One 10 ms frame at 48 kHz stereo: 480 samples per channel, interleaved.
-    const LOW_LATENCY_FRAME_SAMPLES: usize = 480 * 2;
-    let mut pending: Vec<f32> = Vec::with_capacity(STABLE_FRAME_SAMPLES);
+    let mut pending: Vec<f32> = Vec::with_capacity(Mode::Stable.frame_samples());
     let mut out = vec![0u8; 4000];
     // The encoder starts in stable mode (see `OpusEncoder::new`).
-    let mut low_latency_mode = false;
+    let mut current_mode = Mode::Stable;
 
     loop {
-        let low_latency = state.low_latency.load(Ordering::Relaxed);
-        let frame_samples = if low_latency {
-            LOW_LATENCY_FRAME_SAMPLES
-        } else {
-            STABLE_FRAME_SAMPLES
-        };
-        let duration_ms = if low_latency { 10 } else { 20 };
+        let mode = Mode::from_u8(state.mode.load(Ordering::Relaxed));
+        let frame_samples = mode.frame_samples();
+        let duration_ms = mode.ptime_ms();
 
         // React to a mode change: reconfigure the encoder and drop any partial
         // frame buffered under the previous mode.
-        if low_latency != low_latency_mode {
-            low_latency_mode = low_latency;
-            if let Err(e) = enc.set_mode(low_latency) {
+        if mode != current_mode {
+            current_mode = mode;
+            if let Err(e) = enc.set_mode(mode) {
                 tracing::warn!(error = %e, "failed to reconfigure opus encoder");
             }
             pending.clear();
@@ -1246,9 +1334,10 @@ async fn encode_task(mut rx: tokio::sync::mpsc::Receiver<Vec<f32>>, state: Arc<A
             chunk = rx.recv() => {
                 match chunk {
                     Some(chunk) => {
+                        let arrived = Instant::now();
                         pending.extend_from_slice(&chunk);
-                        if pending.len() >= frame_samples {
-                            let frame: Vec<f32> = pending.drain(..frame_samples).collect();
+                        let mut handed_off = false;
+                        for frame in drain_frames(&mut pending, frame_samples) {
                             match enc.encode(&frame, &mut out) {
                                 Ok(n) => {
                                     let data = Bytes::copy_from_slice(&out[..n]);
@@ -1271,10 +1360,25 @@ async fn encode_task(mut rx: tokio::sync::mpsc::Receiver<Vec<f32>>, state: Arc<A
                                         {
                                             tracing::debug!(error = %e, "write_sample failed (expected during teardown)");
                                         }
+                                        handed_off = true;
                                     }
                                 }
                                 Err(e) => tracing::debug!(error = %e, "opus encode failed"),
                             }
+                        }
+                        // Rolling capture+encode latency: chunk arrival to the
+                        // encoded frame(s) being handed to the sender. Only
+                        // measured while a receiver is connected.
+                        if handed_off {
+                            let elapsed_ms = arrived.elapsed().as_secs_f64() * 1000.0;
+                            let mut capture = state
+                                .capture_ms
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            *capture = Some(match *capture {
+                                Some(prev) => prev * 0.5 + elapsed_ms * 0.5,
+                                None => elapsed_ms,
+                            });
                         }
                     }
                     None => break,
@@ -1291,13 +1395,68 @@ async fn encode_task(mut rx: tokio::sync::mpsc::Receiver<Vec<f32>>, state: Arc<A
     }
 }
 
+/// Drain as many complete `frame_samples`-sized frames as `pending` holds,
+/// returning them in order. In ultra mode a 10 ms chunk (960 interleaved
+/// samples) yields two 5 ms frames (480 interleaved samples each). Extracted
+/// from the encode task so the frame splitting is unit-testable.
+fn drain_frames(pending: &mut Vec<f32>, frame_samples: usize) -> Vec<Vec<f32>> {
+    let mut frames = Vec::new();
+    while pending.len() >= frame_samples {
+        frames.push(pending.drain(..frame_samples).collect());
+    }
+    frames
+}
+
+/// Resolve the requested mode from a `POST /api/settings` body. The new
+/// `mode` string wins over the legacy `low_latency` bool when both are
+/// present. Returns `None` when neither field is present or valid.
+fn mode_from_settings(body: &serde_json::Value) -> Option<Mode> {
+    if let Some(name) = body.get("mode").and_then(|v| v.as_str()) {
+        return Mode::from_name(name);
+    }
+    body.get("low_latency")
+        .and_then(|v| v.as_bool())
+        .map(|low_latency| {
+            if low_latency {
+                Mode::LowLatency
+            } else {
+                Mode::Stable
+            }
+        })
+}
+
+/// One-way network latency (RTT/2) in milliseconds from the peer's ICE
+/// candidate-pair stats. Prefers the nominated pair; falls back to the first
+/// pair with a measured round-trip time. `None` when no RTT has been measured
+/// yet.
+fn network_ms_from_stats(report: &RTCStatsReport) -> Option<f64> {
+    let mut nominated = None;
+    let mut any = None;
+    for pair in report.candidate_pairs() {
+        if pair.current_round_trip_time <= 0.0 {
+            continue;
+        }
+        let one_way_ms = pair.current_round_trip_time * 1000.0 / 2.0;
+        if pair.nominated {
+            nominated = Some(one_way_ms);
+            break;
+        }
+        any.get_or_insert(one_way_ms);
+    }
+    nominated.or(any)
+}
+
 /// Broadcast a stats JSON message and log a Phase 1-style line every second.
 async fn stats_task(state: Arc<AppState>) {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     let start = std::time::Instant::now();
     loop {
         interval.tick().await;
-        let stats = state.stats.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let stats = state
+            .stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let dropped = state.dropped.load(Ordering::Relaxed);
         let msg = serde_json::json!({
             "type": "stats",
@@ -1344,7 +1503,11 @@ pub async fn run(state: Arc<AppState>, addr: SocketAddr) -> Result<()> {
     // Clean shutdown: pause capture and report final stats.
     let _ = handle.shutdown.send(());
     let _ = handle.paused.recv_timeout(Duration::from_secs(2));
-    let stats = state.stats.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let stats = state
+        .stats
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     println!(
         "[INFO] final stats: frames: {} | rms: {:.3} | peak: {:.3} | dropouts: {} | dropped: {}",
         stats.frames,
@@ -1370,15 +1533,30 @@ mod tests {
     #[test]
     fn origin_allowed_rules() {
         // Matching host (with port on both sides) is allowed.
-        assert!(origin_allowed(Some("http://192.168.1.5:8765"), "192.168.1.5:8765"));
+        assert!(origin_allowed(
+            Some("http://192.168.1.5:8765"),
+            "192.168.1.5:8765"
+        ));
         // Mismatched host is rejected.
-        assert!(!origin_allowed(Some("http://evil.example"), "192.168.1.5:8765"));
+        assert!(!origin_allowed(
+            Some("http://evil.example"),
+            "192.168.1.5:8765"
+        ));
         // Missing origin (curl, tests) is allowed.
         assert!(origin_allowed(None, "192.168.1.5:8765"));
         // Loopback origins are allowed even when the Host header is a LAN IP.
-        assert!(origin_allowed(Some("http://localhost:8765"), "192.168.1.5:8765"));
-        assert!(origin_allowed(Some("http://127.0.0.1:8765"), "192.168.1.5:8765"));
-        assert!(origin_allowed(Some("http://[::1]:8765"), "192.168.1.5:8765"));
+        assert!(origin_allowed(
+            Some("http://localhost:8765"),
+            "192.168.1.5:8765"
+        ));
+        assert!(origin_allowed(
+            Some("http://127.0.0.1:8765"),
+            "192.168.1.5:8765"
+        ));
+        assert!(origin_allowed(
+            Some("http://[::1]:8765"),
+            "192.168.1.5:8765"
+        ));
         // Malformed / opaque origins are rejected.
         assert!(!origin_allowed(Some("null"), "192.168.1.5:8765"));
         assert!(!origin_allowed(Some("not-a-url"), "192.168.1.5:8765"));
@@ -1410,5 +1588,131 @@ mod tests {
             pairing_url(&"::1".parse().unwrap(), 8765, "abc123"),
             "http://[::1]:8765/?token=abc123"
         );
+    }
+
+    #[test]
+    fn mode_from_settings_parses_legacy_bool() {
+        assert_eq!(
+            mode_from_settings(&serde_json::json!({ "low_latency": true })),
+            Some(Mode::LowLatency)
+        );
+        assert_eq!(
+            mode_from_settings(&serde_json::json!({ "low_latency": false })),
+            Some(Mode::Stable)
+        );
+    }
+
+    #[test]
+    fn mode_from_settings_parses_mode_string() {
+        assert_eq!(
+            mode_from_settings(&serde_json::json!({ "mode": "stable" })),
+            Some(Mode::Stable)
+        );
+        assert_eq!(
+            mode_from_settings(&serde_json::json!({ "mode": "low_latency" })),
+            Some(Mode::LowLatency)
+        );
+        assert_eq!(
+            mode_from_settings(&serde_json::json!({ "mode": "ultra" })),
+            Some(Mode::Ultra)
+        );
+    }
+
+    #[test]
+    fn mode_from_settings_mode_wins_over_legacy_bool() {
+        assert_eq!(
+            mode_from_settings(&serde_json::json!({ "mode": "stable", "low_latency": true })),
+            Some(Mode::Stable)
+        );
+        assert_eq!(
+            mode_from_settings(&serde_json::json!({ "mode": "ultra", "low_latency": false })),
+            Some(Mode::Ultra)
+        );
+    }
+
+    #[test]
+    fn mode_from_settings_invalid_returns_none() {
+        assert_eq!(mode_from_settings(&serde_json::json!({})), None);
+        assert_eq!(
+            mode_from_settings(&serde_json::json!({ "mode": "bogus" })),
+            None
+        );
+        assert_eq!(
+            mode_from_settings(&serde_json::json!({ "low_latency": "yes" })),
+            None
+        );
+    }
+
+    #[test]
+    fn drain_frames_splits_5ms_frames_per_chunk() {
+        // One 10 ms chunk at 48 kHz stereo = 960 interleaved samples.
+        let mut pending: Vec<f32> = (0..960).map(|i| i as f32).collect();
+
+        // Ultra mode: 240 samples per channel = 480 interleaved per frame, so
+        // one chunk splits into two 5 ms frames.
+        let frames = drain_frames(&mut pending, Mode::Ultra.frame_samples());
+        assert_eq!(frames.len(), 2, "a 10 ms chunk must yield two 5 ms frames");
+        assert_eq!(frames[0].len(), 480);
+        assert_eq!(frames[1].len(), 480);
+        assert!(pending.is_empty(), "no samples may be left over");
+
+        // Low-latency mode: one 10 ms frame per chunk.
+        let mut pending: Vec<f32> = (0..960).map(|i| i as f32).collect();
+        let frames = drain_frames(&mut pending, Mode::LowLatency.frame_samples());
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].len(), 960);
+        assert!(pending.is_empty());
+
+        // Stable mode: a single chunk is only half a 20 ms frame.
+        let mut pending: Vec<f32> = (0..960).map(|i| i as f32).collect();
+        let frames = drain_frames(&mut pending, Mode::Stable.frame_samples());
+        assert!(frames.is_empty(), "one chunk must not fill a 20 ms frame");
+        assert_eq!(pending.len(), 960, "the chunk must stay buffered");
+
+        // Two chunks fill a stable frame.
+        pending.extend((0..960).map(|i| i as f32));
+        let frames = drain_frames(&mut pending, Mode::Stable.frame_samples());
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].len(), 1920);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn latency_breakdown_all_null_without_receiver() {
+        let state = AppState::with_token("testtoken01".to_string());
+        let breakdown = latency_breakdown_json(&state);
+        assert!(breakdown["capture_ms"].is_null());
+        assert!(breakdown["network_ms"].is_null());
+        assert!(breakdown["receiver_ms"].is_null());
+        assert!(breakdown["total_ms"].is_null());
+    }
+
+    #[test]
+    fn latency_breakdown_derives_receiver_ms() {
+        let state = AppState::with_token("testtoken01".to_string());
+        *state.connected_latency.lock().unwrap() = Some(42);
+        *state.capture_ms.lock().unwrap() = Some(5.0);
+        *state.network_ms.lock().unwrap() = Some(3.0);
+
+        let breakdown = latency_breakdown_json(&state);
+        assert_eq!(breakdown["capture_ms"], 5.0);
+        assert_eq!(breakdown["network_ms"], 3.0);
+        assert_eq!(breakdown["receiver_ms"], 34.0);
+        assert_eq!(breakdown["total_ms"], 42.0);
+    }
+
+    #[test]
+    fn latency_breakdown_clamps_negative_receiver_ms() {
+        let state = AppState::with_token("testtoken01".to_string());
+        *state.connected_latency.lock().unwrap() = Some(10);
+        *state.capture_ms.lock().unwrap() = Some(20.0);
+        *state.network_ms.lock().unwrap() = Some(5.0);
+
+        let breakdown = latency_breakdown_json(&state);
+        assert_eq!(
+            breakdown["receiver_ms"], 0.0,
+            "receiver_ms must clamp to >= 0"
+        );
+        assert_eq!(breakdown["total_ms"], 10.0);
     }
 }

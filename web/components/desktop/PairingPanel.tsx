@@ -3,7 +3,7 @@
 import { Link2, QrCode } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { CopyButton } from '@/components/connection/CopyButton'
-import { fmtBitrate, fmtChannels, fmtSampleRate } from '@/lib/format'
+import { fmtBitrate, fmtChannels, fmtMode, fmtSampleRate } from '@/lib/format'
 import type { Status } from '@/lib/api'
 
 interface PairingPanelProps {
@@ -49,7 +49,7 @@ export function PairingPanel({ status, onShowQr }: PairingPanelProps) {
         ) : null}
         <span className="text-dim">·</span>
         <span className="rounded-sm border border-line px-1.5 py-0.5 text-[11px] font-medium text-sub">
-          {audio ? (audio.mode === 'low_latency' ? 'Low Latency' : 'Stable') : '—'}
+          {audio ? fmtMode(audio.mode) : '—'}
         </span>
       </div>
     </section>

@@ -5,8 +5,8 @@
 //! - `capture [--seconds N]` — capture loopback audio for N seconds (default 10)
 
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -138,7 +138,8 @@ fn run_devices() -> Result<()> {
 }
 
 fn run_capture(seconds: u64) -> Result<()> {
-    let stream = CaptureStream::start(CaptureConfig::default()).context("starting loopback capture")?;
+    let stream =
+        CaptureStream::start(CaptureConfig::default()).context("starting loopback capture")?;
 
     println!(
         "[INFO] device: {} | {} Hz | {} ch | buffer {:?}",

@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
-    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let manifest_dir =
+        PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     // crates/server -> workspace root -> web
     let web_dir = manifest_dir.join("../../web");
     let out_index = web_dir.join("out").join("index.html");
@@ -23,14 +24,33 @@ fn main() {
     // the new files.
     println!("cargo:rerun-if-changed=../web/out");
 
+    // Embed Windows version info and the app icon into the .exe.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let mut res = winres::WindowsResource::new();
+        res.set_version_info(winres::VersionInfo::FILEVERSION, 0x0000_0001_0000_0000) // 0.1.0.0
+            .set_version_info(winres::VersionInfo::PRODUCTVERSION, 0x0000_0001_0000_0000) // 0.1.0.0
+            .set("ProductName", "AudioBridge")
+            .set(
+                "FileDescription",
+                "Stream PC audio to your phone on your LAN",
+            )
+            .set("OriginalFilename", "audiobridge-server.exe")
+            .set(
+                "LegalCopyright",
+                "Copyright (c) 2026 AudioBridge contributors",
+            )
+            .set_icon("assets/icon.ico");
+        res.compile().expect("failed to embed Windows resources");
+    }
+
+    println!("cargo:rerun-if-changed=assets/icon.ico");
+
     // Fast path: the UI is already built.
     if out_index.exists() {
         return;
     }
 
-    println!(
-        "cargo:warning=web/out not found; building the Next.js UI (npm ci && npm run build)"
-    );
+    println!("cargo:warning=web/out not found; building the Next.js UI (npm ci && npm run build)");
     run_npm(&web_dir, &["ci"], "npm ci");
     run_npm(&web_dir, &["run", "build"], "npm run build");
 

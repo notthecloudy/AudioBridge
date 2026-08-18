@@ -2,7 +2,7 @@
 
 import type { ReactNode } from 'react'
 import { cn } from '@/lib/cn'
-import { fmtBitrate, fmtChannels, fmtLevel, fmtSampleRate } from '@/lib/format'
+import { fmtBitrate, fmtChannels, fmtLevel, fmtMode, fmtSampleRate } from '@/lib/format'
 import type { Status } from '@/lib/api'
 
 interface DiagnosticsPanelProps {
@@ -41,6 +41,7 @@ export function DiagnosticsPanel({ status }: DiagnosticsPanelProps) {
   const connected = status?.connected ?? null
   const audio = status?.audio ?? null
   const stats = status?.stats ?? null
+  const breakdown = connected?.latency_breakdown ?? null
 
   return (
     <section className="anim-rise pt-10">
@@ -59,10 +60,7 @@ export function DiagnosticsPanel({ status }: DiagnosticsPanelProps) {
           <Row label="Channels" value={audio ? fmtChannels(audio.channels) : '—'} />
           <Row label="Codec" value={audio?.codec ?? '—'} />
           <Row label="Bitrate" value={audio ? fmtBitrate(audio.bitrate) : '—'} />
-          <Row
-            label="Mode"
-            value={audio ? (audio.mode === 'low_latency' ? 'Low Latency' : 'Stable') : '—'}
-          />
+          <Row label="Mode" value={audio ? fmtMode(audio.mode) : '—'} />
         </Section>
 
         <Section title="Performance">
@@ -74,6 +72,13 @@ export function DiagnosticsPanel({ status }: DiagnosticsPanelProps) {
           <Row label="Peak" value={stats ? fmtLevel(stats.peak) : '—'} bar={stats?.peak} />
           <Row label="Dropouts" value={stats ? String(stats.dropouts) : '—'} />
           <Row label="Dropped" value={stats ? String(stats.dropped) : '—'} />
+        </Section>
+
+        <Section title="Latency Breakdown">
+          <Row label="Capture" value={breakdown?.capture_ms != null ? `${Math.round(breakdown.capture_ms)} ms` : '—'} />
+          <Row label="Network" value={breakdown?.network_ms != null ? `${Math.round(breakdown.network_ms)} ms` : '—'} />
+          <Row label="Receiver" value={breakdown?.receiver_ms != null ? `${Math.round(breakdown.receiver_ms)} ms` : '—'} />
+          <Row label="Total" value={breakdown?.total_ms != null ? `${Math.round(breakdown.total_ms)} ms` : '—'} />
         </Section>
 
         <p className={cn('mt-6 text-[12px] text-dim')}>

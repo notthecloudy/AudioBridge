@@ -6,13 +6,13 @@
 //! device-change notification.
 
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use audiobridge_server::{
-    build_router, notify_device_changed, release_session, try_acquire_session, AppState,
-    HeartbeatConfig,
+    AppState, HeartbeatConfig, build_router, notify_device_changed, release_session,
+    try_acquire_session,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -27,9 +27,12 @@ async fn spawn_server(state: Arc<AppState>) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
-            .await
-            .unwrap();
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     addr
 }
@@ -43,9 +46,11 @@ fn ws_url(addr: SocketAddr, token: Option<&str>) -> String {
 }
 
 /// Read the next text message, panicking on anything else.
-async fn next_text(ws: &mut tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
->) -> serde_json::Value {
+async fn next_text(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> serde_json::Value {
     let msg = ws.next().await.unwrap().expect("expected a message");
     let WsMessage::Text(text) = msg else {
         panic!("expected text message, got {msg:?}");
@@ -55,9 +60,11 @@ async fn next_text(ws: &mut tokio_tungstenite::WebSocketStream<
 
 /// Read the next text message, skipping ping/pong frames. Used by heartbeat
 /// tests where the server pings frequently.
-async fn next_text_skip_pings(ws: &mut tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
->) -> serde_json::Value {
+async fn next_text_skip_pings(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> serde_json::Value {
     loop {
         let msg = ws.next().await.unwrap().expect("expected a message");
         match msg {
@@ -87,8 +94,14 @@ async fn http_get(addr: SocketAddr, path: &str) -> (u16, String, String) {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let chunked = head.to_ascii_lowercase().contains("transfer-encoding: chunked");
-    let body = if chunked { decode_chunked(body) } else { body.to_string() };
+    let chunked = head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked");
+    let body = if chunked {
+        decode_chunked(body)
+    } else {
+        body.to_string()
+    };
     (status, head.to_string(), body)
 }
 
@@ -132,8 +145,14 @@ async fn http_post(addr: SocketAddr, path: &str, body: &str) -> (u16, String, St
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let chunked = head.to_ascii_lowercase().contains("transfer-encoding: chunked");
-    let body = if chunked { decode_chunked(body) } else { body.to_string() };
+    let chunked = head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked");
+    let body = if chunked {
+        decode_chunked(body)
+    } else {
+        body.to_string()
+    };
     (status, head.to_string(), body)
 }
 
@@ -359,12 +378,49 @@ async fn api_settings_low_latency_toggle() {
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(json["ok"], true);
     assert_eq!(json["settings"]["low_latency"], true);
-    assert!(state.low_latency.load(Ordering::Relaxed));
+    assert_eq!(json["settings"]["mode"], "low_latency");
+    assert_eq!(state.mode.load(Ordering::Relaxed), 1);
 
     // Reset to the default so other tests are unaffected.
-    let (status, _head, _body) = http_post(addr, "/api/settings", r#"{"low_latency": false}"#).await;
+    let (status, _head, _body) =
+        http_post(addr, "/api/settings", r#"{"low_latency": false}"#).await;
     assert_eq!(status, 200);
-    assert!(!state.low_latency.load(Ordering::Relaxed));
+    assert_eq!(state.mode.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn api_settings_mode_string_and_precedence() {
+    let state = Arc::new(AppState::with_token(TOKEN.to_string()));
+    let addr = spawn_server(Arc::clone(&state)).await;
+
+    // The new `mode` string selects ultra directly.
+    let (status, _head, body) = http_post(addr, "/api/settings", r#"{"mode": "ultra"}"#).await;
+    assert_eq!(status, 200);
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["settings"]["mode"], "ultra");
+    assert_eq!(json["settings"]["ptime"], 5);
+    assert_eq!(json["settings"]["bitrate"], 64000);
+    assert_eq!(json["settings"]["low_latency"], true);
+    assert_eq!(state.mode.load(Ordering::Relaxed), 2);
+
+    // `mode` wins over the legacy `low_latency` bool when both are present.
+    let (status, _head, body) = http_post(
+        addr,
+        "/api/settings",
+        r#"{"mode": "stable", "low_latency": true}"#,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["settings"]["mode"], "stable");
+    assert_eq!(json["settings"]["low_latency"], false);
+    assert_eq!(state.mode.load(Ordering::Relaxed), 0);
+
+    // Reset to the default so other tests are unaffected.
+    let (status, _head, _body) = http_post(addr, "/api/settings", r#"{"mode": "stable"}"#).await;
+    assert_eq!(status, 200);
+    assert_eq!(state.mode.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
@@ -451,9 +507,11 @@ async fn identify_and_latency_reported_in_status() {
     let hello = next_text(&mut ws).await;
     assert_eq!(hello["type"], "hello");
 
-    ws.send(WsMessage::Text(r#"{"type":"identify","device":"iPhone"}"#.into()))
-        .await
-        .unwrap();
+    ws.send(WsMessage::Text(
+        r#"{"type":"identify","device":"iPhone"}"#.into(),
+    ))
+    .await
+    .unwrap();
     ws.send(WsMessage::Text(r#"{"type":"latency","ms":42}"#.into()))
         .await
         .unwrap();

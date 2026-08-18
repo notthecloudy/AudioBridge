@@ -17,7 +17,7 @@ use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use audiobridge_server::{pairing_url, AppState, run};
+use audiobridge_server::{AppState, pairing_url, run};
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -34,7 +34,11 @@ fn main() -> ExitCode {
             "firewall rule install: {}",
             if ok { "ok" } else { "failed" }
         );
-        return if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+        return if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
     }
     if args.iter().any(|a| a == "--remove-firewall") {
         let ok = audiobridge_server::firewall::remove_rule();
@@ -42,7 +46,11 @@ fn main() -> ExitCode {
             "firewall rule removal: {}",
             if ok { "ok" } else { "failed" }
         );
-        return if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+        return if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
     }
 
     let port = parse_port();
@@ -224,5 +232,7 @@ fn print_urls(state: &AppState) {
         pairing_url(&ip, state.port, &state.pairing_token)
     );
     println!("Desktop UI: http://127.0.0.1:{}/", state.port);
-    println!("If the phone cannot connect, allow audiobridge-server through Windows Firewall (private networks).");
+    println!(
+        "If the phone cannot connect, allow audiobridge-server through Windows Firewall (private networks)."
+    );
 }

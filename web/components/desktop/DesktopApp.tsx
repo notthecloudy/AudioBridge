@@ -10,6 +10,7 @@ import { DiagnosticsPanel } from './DiagnosticsPanel'
 import { QRDialog } from '@/components/connection/QRDialog'
 import { getStatus } from '@/lib/api'
 import { usePolling } from '@/lib/usePolling'
+import { useReconnecting } from '@/lib/useReconnecting'
 
 export type View = 'overview' | 'devices' | 'settings' | 'diagnostics'
 
@@ -17,6 +18,7 @@ const VIEWS: View[] = ['overview', 'devices', 'settings', 'diagnostics']
 
 export function DesktopApp() {
   const { data: status, error } = usePolling(getStatus, 1000)
+  const reconnecting = useReconnecting(status)
   const [view, setView] = useState<View>('overview')
   const [qrOpen, setQrOpen] = useState(false)
 
@@ -44,7 +46,7 @@ export function DesktopApp() {
       <main className="mx-auto w-full max-w-[680px] px-5 pb-24 sm:px-6">
         {view === 'overview' ? (
           <>
-            <StatusHero status={status} error={error} />
+            <StatusHero status={status} error={error} reconnecting={reconnecting} />
             <PairingPanel status={status} onShowQr={showQr} />
             <DeviceList status={status} onShowQr={showQr} onDiagnostics={() => setView('diagnostics')} />
           </>

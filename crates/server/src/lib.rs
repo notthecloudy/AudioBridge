@@ -26,6 +26,14 @@
 //! (low-latency mode), encodes it with Opus (48 kHz, 128 kbps stable / 96 kbps
 //! low-latency, inband FEC in stable mode), and writes the encoded frame to
 //! the active `TrackLocalStaticSample`, which packetizes it into RTP.
+//!
+//! # Reliability
+//!
+//! The signaling socket is kept alive with a WebSocket ping every 15 seconds;
+//! a receiver that stops answering pongs for 30 seconds (two missed pings) is
+//! closed with code 4003 "session timeout". The capture thread polls the
+//! default output device every ~2 seconds and restarts the WASAPI stream when
+//! it changes, notifying the active receiver with a `device_changed` message.
 
 mod opus;
 
@@ -73,6 +81,26 @@ pub struct ActiveTrack {
     pub ssrc: u32,
 }
 
+/// Heartbeat configuration for the signaling WebSocket. Tests use short
+/// intervals; production uses the defaults (ping every 15 s, close after 30 s
+/// without a pong).
+#[derive(Debug, Clone, Copy)]
+pub struct HeartbeatConfig {
+    /// How often a ping is sent to the receiver.
+    pub ping_interval: Duration,
+    /// How long without a pong before the session is closed with code 4003.
+    pub timeout: Duration,
+}
+
+impl Default for HeartbeatConfig {
+    fn default() -> Self {
+        Self {
+            ping_interval: Duration::from_secs(15),
+            timeout: Duration::from_secs(30),
+        }
+    }
+}
+
 /// Shared server state.
 pub struct AppState {
     /// Pairing token, generated at server start. Every `/ws` connection must
@@ -115,6 +143,9 @@ pub struct AppState {
     /// Whether the server should start with Windows (HKCU Run key). Read from
     /// the registry at construction; updated by `POST /api/settings`.
     pub launch_at_startup: Arc<AtomicBool>,
+    /// Heartbeat settings for the signaling socket. Tests override this with
+    /// short intervals.
+    pub heartbeat: Arc<Mutex<HeartbeatConfig>>,
 }
 
 impl AppState {
@@ -158,6 +189,7 @@ impl AppState {
             low_latency: Arc::new(AtomicBool::new(false)),
             control_tx: Arc::new(Mutex::new(None)),
             launch_at_startup: Arc::new(AtomicBool::new(read_launch_at_startup())),
+            heartbeat: Arc::new(Mutex::new(HeartbeatConfig::default())),
         }
     }
 }
@@ -503,6 +535,33 @@ fn clear_active_track(state: &AppState) {
     *active = None;
 }
 
+/// Notify the active receiver (if any) that the default output device
+/// changed. Returns `true` if a receiver was notified. Called by the capture
+/// thread when it detects a device change.
+pub fn notify_device_changed(state: &AppState) -> bool {
+    let tx = state
+        .control_tx
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    match tx {
+        Some(tx) => {
+            let _ = tx.send(serde_json::json!({ "type": "device_changed" }));
+            true
+        }
+        None => false,
+    }
+}
+
+/// Stable identity of the current default output device (cpal `DeviceId`),
+/// used to detect device changes. `None` when no default output device is
+/// available.
+fn default_device_id() -> Option<String> {
+    let host = cpal::default_host();
+    let device = host.default_output_device()?;
+    device.id().ok().map(|id| id.to_string())
+}
+
 /// Generate a 10-character URL-safe pairing token (alphanumeric).
 pub fn generate_token() -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -598,6 +657,19 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, token: Optio
         tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
     *state.control_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(control_tx);
 
+    // Heartbeat: ping every `ping_interval`; if no pong arrives within
+    // `timeout` (two missed pings), the receiver is gone and the session is
+    // closed with code 4003. Browsers auto-respond to pings, so healthy
+    // clients are never affected. The first tick is delayed by one interval so
+    // short-lived connections never see a ping.
+    let heartbeat = *state.heartbeat.lock().unwrap_or_else(|e| e.into_inner());
+    let mut heartbeat_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + heartbeat.ping_interval,
+        heartbeat.ping_interval,
+    );
+    heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_pong = tokio::time::Instant::now();
+
     let low_latency = state.low_latency.load(Ordering::Relaxed);
     let hello = serde_json::json!({
         "type": "hello",
@@ -687,9 +759,48 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, token: Optio
                             }
                         }
                     }
+                    Some(Ok(Message::Pong(_))) => {
+                        // The receiver answered a ping; reset the timeout.
+                        last_pong = tokio::time::Instant::now();
+                    }
                     Some(Ok(Message::Close(_))) => break,
                     Some(Err(_)) => break,
                     _ => {}
+                }
+            }
+            _ = heartbeat_tick.tick() => {
+                // No pong within the timeout (two missed pings): the receiver
+                // is gone. Close with a dedicated code so the receiver page
+                // can distinguish a timeout from a normal disconnect.
+                if last_pong.elapsed() >= heartbeat.timeout {
+                    let _ = socket
+                        .send(Message::Close(Some(CloseFrame {
+                            code: 4003,
+                            reason: "session timeout".into(),
+                        })))
+                        .await;
+                    // Complete the close handshake: keep reading until the
+                    // receiver acknowledges the close (or a short grace period
+                    // elapses) so the TCP connection closes cleanly (FIN)
+                    // instead of being reset, which would discard the close
+                    // frame on the receiver's side.
+                    let grace_deadline =
+                        tokio::time::Instant::now() + Duration::from_secs(2);
+                    loop {
+                        match tokio::time::timeout_at(grace_deadline, socket.recv()).await {
+                            Ok(Some(Ok(Message::Close(_)))) => break,
+                            Ok(Some(Ok(_))) => continue,
+                            _ => break,
+                        }
+                    }
+                    break;
+                }
+                if socket
+                    .send(Message::Ping(Bytes::from_static(b"audiobridge")))
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
             }
             control = control_rx.recv() => {
@@ -906,25 +1017,64 @@ pub async fn spawn_capture(state: Arc<AppState>) -> Result<CaptureHandle> {
     std::thread::Builder::new()
         .name("audiobridge-capture".to_string())
         .spawn(move || {
-            match build_capture_stream(&capture_state, chunk_tx) {
-                Ok(stream) => {
+            let mut stream = match build_capture_stream(&capture_state, chunk_tx.clone()) {
+                Ok(s) => {
                     let _ = startup_tx.send(Ok(()));
-                    loop {
-                        match shutdown_rx.recv_timeout(Duration::from_secs(1)) {
-                            Ok(()) => {
-                                if let Err(e) = stream.pause() {
-                                    tracing::warn!(error = %e, "failed to pause capture stream");
-                                }
-                                let _ = paused_tx.send(());
-                                break;
-                            }
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                        }
-                    }
+                    s
                 }
                 Err(e) => {
                     let _ = startup_tx.send(Err(e));
+                    return;
+                }
+            };
+            // Identity of the device the stream was built on. Polled every ~2
+            // seconds; when it changes the stream is restarted on the new
+            // default device.
+            let mut current_device = default_device_id();
+            let mut poll_count = 0u32;
+            loop {
+                match shutdown_rx.recv_timeout(Duration::from_secs(1)) {
+                    Ok(()) => {
+                        if let Err(e) = stream.pause() {
+                            tracing::warn!(error = %e, "failed to pause capture stream");
+                        }
+                        let _ = paused_tx.send(());
+                        break;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        poll_count += 1;
+                        // Poll the default output device roughly every 2 s.
+                        if poll_count % 2 == 0 {
+                            let new_device = default_device_id();
+                            if new_device != current_device {
+                                tracing::info!(
+                                    old = ?current_device,
+                                    new = ?new_device,
+                                    "default output device changed; restarting capture"
+                                );
+                                notify_device_changed(&capture_state);
+                                match build_capture_stream(&capture_state, chunk_tx.clone()) {
+                                    Ok(new_stream) => {
+                                        if let Err(e) = stream.pause() {
+                                            tracing::warn!(
+                                                error = %e,
+                                                "failed to pause old capture stream"
+                                            );
+                                        }
+                                        stream = new_stream;
+                                        current_device = new_device;
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            error = %e,
+                                            "failed to restart capture on new device; keeping old stream"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
         })

@@ -22,6 +22,7 @@ export type ServerMessage =
   | { type: 'error'; message: string }
   | { type: 'volume'; value: number }
   | { type: 'disconnect' }
+  | { type: 'device_changed' }
 
 export type ClientMessage =
   | { type: 'offer'; sdp: string }
@@ -45,6 +46,8 @@ export interface SignalingHandlers {
 export const CLOSE_CODES = {
   MISSING_TOKEN: 4001,
   WRONG_TOKEN: 4002,
+  /** Server closed a genuinely dead session (ping timeout). */
+  SESSION_TIMEOUT: 4003,
 } as const
 
 export class SignalingClient {

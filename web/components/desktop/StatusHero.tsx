@@ -25,10 +25,13 @@ export function heroState(status: Status | null, error: Error | null): HeroState
 interface StatusHeroProps {
   status: Status | null
   error: Error | null
+  /** Derived from poll history: a device just dropped off. */
+  reconnecting?: boolean
 }
 
-export function StatusHero({ status, error }: StatusHeroProps) {
-  const state = heroState(status, error)
+export function StatusHero({ status, error, reconnecting = false }: StatusHeroProps) {
+  const base = heroState(status, error)
+  const state: HeroState = base === 'ready' && reconnecting ? 'reconnecting' : base
   const { dot, label, sub } = DOT[state]
 
   return (

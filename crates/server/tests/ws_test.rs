@@ -1,15 +1,19 @@
 //! WebRTC signaling protocol tests: spawns the router (no audio device
 //! needed), connects a tokio-tungstenite client, and asserts the hello JSON,
 //! stats forwarding, invalid-offer handling, the one-receiver session guard,
-//! pairing-token close codes, origin rejection, and the loopback-only QR
-//! endpoint.
+//! pairing-token close codes, origin rejection, the loopback-only QR
+//! endpoint, the heartbeat (stale-session close 4003 / keep-alive), and the
+//! device-change notification.
 
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use audiobridge_server::{build_router, release_session, try_acquire_session, AppState};
+use audiobridge_server::{
+    build_router, notify_device_changed, release_session, try_acquire_session, AppState,
+    HeartbeatConfig,
+};
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
@@ -47,6 +51,21 @@ async fn next_text(ws: &mut tokio_tungstenite::WebSocketStream<
         panic!("expected text message, got {msg:?}");
     };
     serde_json::from_str(&text).unwrap()
+}
+
+/// Read the next text message, skipping ping/pong frames. Used by heartbeat
+/// tests where the server pings frequently.
+async fn next_text_skip_pings(ws: &mut tokio_tungstenite::WebSocketStream<
+    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+>) -> serde_json::Value {
+    loop {
+        let msg = ws.next().await.unwrap().expect("expected a message");
+        match msg {
+            WsMessage::Text(text) => return serde_json::from_str(&text).unwrap(),
+            WsMessage::Ping(_) | WsMessage::Pong(_) => continue,
+            other => panic!("expected text message, got {other:?}"),
+        }
+    }
 }
 
 /// Minimal HTTP/1.1 GET over a raw TCP stream (no extra dev-deps needed).
@@ -455,6 +474,120 @@ async fn identify_and_latency_reported_in_status() {
     let status = status.expect("connected device was not reported in /api/status");
     assert_eq!(status["connected"]["device"], "iPhone");
     assert_eq!(status["connected"]["latency_ms"], 42);
+}
+
+#[tokio::test]
+async fn ws_stale_session_closed_with_4003() {
+    let state = Arc::new(AppState::with_token(TOKEN.to_string()));
+    *state.heartbeat.lock().unwrap() = HeartbeatConfig {
+        ping_interval: Duration::from_millis(100),
+        timeout: Duration::from_millis(300),
+    };
+    let addr = spawn_server(Arc::clone(&state)).await;
+    let (mut ws, _resp) = tokio_tungstenite::connect_async(ws_url(addr, Some(TOKEN)))
+        .await
+        .unwrap();
+
+    // Consume hello.
+    let hello = next_text(&mut ws).await;
+    assert_eq!(hello["type"], "hello");
+
+    // Stop reading for longer than the heartbeat timeout: tokio-tungstenite
+    // only auto-pongs while reading, so the server's pings go unanswered and
+    // the session must be closed with 4003.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Read until the close frame (buffered pings precede it).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session was not closed after heartbeat timeout"
+        );
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("timed out waiting for close")
+            .unwrap()
+            .expect("expected a message");
+        match msg {
+            WsMessage::Close(Some(frame)) => {
+                assert_eq!(u16::from(frame.code), 4003);
+                assert_eq!(frame.reason, "session timeout");
+                break;
+            }
+            WsMessage::Ping(_) | WsMessage::Pong(_) => continue,
+            other => panic!("expected close frame, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn ws_heartbeat_keeps_alive_client_connected() {
+    let state = Arc::new(AppState::with_token(TOKEN.to_string()));
+    *state.heartbeat.lock().unwrap() = HeartbeatConfig {
+        ping_interval: Duration::from_millis(100),
+        timeout: Duration::from_millis(300),
+    };
+    let addr = spawn_server(Arc::clone(&state)).await;
+    let (mut ws, _resp) = tokio_tungstenite::connect_async(ws_url(addr, Some(TOKEN)))
+        .await
+        .unwrap();
+
+    // Consume hello.
+    let hello = next_text(&mut ws).await;
+    assert_eq!(hello["type"], "hello");
+
+    // Keep reading for longer than the heartbeat timeout: the client
+    // auto-pongs while reading, so the session must stay alive.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(700);
+    while tokio::time::Instant::now() < deadline {
+        let msg = tokio::time::timeout(Duration::from_millis(500), ws.next())
+            .await
+            .expect("connection closed unexpectedly")
+            .unwrap()
+            .expect("expected a message");
+        match msg {
+            WsMessage::Ping(_) => {} // auto-ponged by the client
+            WsMessage::Text(_) => {}
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    // The session is still alive: the control channel still forwards.
+    let (status, _head, _body) = http_post(addr, "/api/volume", r#"{"volume": 0.5}"#).await;
+    assert_eq!(status, 200);
+    let msg = tokio::time::timeout(Duration::from_secs(5), next_text_skip_pings(&mut ws))
+        .await
+        .expect("timed out waiting for volume message");
+    assert_eq!(msg["type"], "volume");
+    assert_eq!(msg["value"], 0.5);
+}
+
+#[tokio::test]
+async fn device_changed_notifies_active_receiver() {
+    let state = Arc::new(AppState::with_token(TOKEN.to_string()));
+    let addr = spawn_server(Arc::clone(&state)).await;
+    let (mut ws, _resp) = tokio_tungstenite::connect_async(ws_url(addr, Some(TOKEN)))
+        .await
+        .unwrap();
+
+    // Consume hello; the control channel is set up before it is sent.
+    let hello = next_text(&mut ws).await;
+    assert_eq!(hello["type"], "hello");
+
+    // Simulate the capture thread detecting a default-device change.
+    assert!(notify_device_changed(&state));
+
+    let msg = tokio::time::timeout(Duration::from_secs(5), next_text(&mut ws))
+        .await
+        .expect("timed out waiting for device_changed message");
+    assert_eq!(msg["type"], "device_changed");
+}
+
+#[test]
+fn device_changed_without_receiver_is_noop() {
+    let state = AppState::with_token(TOKEN.to_string());
+    assert!(!notify_device_changed(&state));
 }
 
 #[test]

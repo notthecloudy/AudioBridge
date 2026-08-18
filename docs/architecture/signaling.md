@@ -41,10 +41,12 @@ All messages are JSON objects with a `type` field. Errors carry a `message` stri
 | `error` | protocol or session error | `message` (human-readable), optional stable `code` |
 | `volume` | desktop-initiated volume change | `value` (0..1) |
 | `disconnect` | desktop-initiated disconnect | - |
+| `device_changed` | capture device switched on the PC | - |
 
 Implemented today: the client sends `offer`, `ice`, `identify`, and `latency`; the server sends
-`hello`, `answer`, `ice`, `state`, `stats`, `error`, `volume`, and `disconnect`. `welcome`, `bye`,
-server-initiated `offer`, and client `state` are **Not yet tested** (future phases).
+`hello`, `answer`, `ice`, `state`, `stats`, `error`, `volume`, `disconnect`, and `device_changed`.
+`welcome`, `bye`, server-initiated `offer`, and client `state` are **Not yet tested** (future
+phases).
 
 `welcome` carries the **PC name** so the phone can confirm it is talking to the right machine; the
 receiver page shows it under the Connect button (the ADR-003 consequence: graceful "wrong/stale URL"
@@ -95,9 +97,16 @@ All timers are relative to message receipt on each side; no clock synchronizatio
   issues a new token and invalidates the old one. Reconnecting with a stale token produces a clear
   error telling the user to scan the current QR (`security.md`). Per-pairing rotation is **future
   work**.
+- **Implemented (Phase 6):** the receiver auto-reconnects with exponential backoff
+  (1 s → 15 s cap, retry forever) on any close except 4001/4002; `visibilitychange` skips the
+  backoff wait; a 12 s negotiation timeout falls back to the error state with Try again. The
+  server pings every 15 s and closes sessions that stop ponging with code **4003** "session
+  timeout" (stale-session reaping). A server restart mid-session therefore ends in 4002 with the
+  guidance "The server restarted. Scan the QR code again to reconnect." (re-pair required by
+  design, `security.md` §2.1).
 - A signaling drop must **not** stop audio that is already flowing - media is independent UDP - so the
-  receiver keeps playing and the UI shows "control connection lost, reconnecting..." (**Not yet
-  tested** - Phase 6).
+  receiver keeps playing and the UI shows "control connection lost, reconnecting..." (**Tested** -
+  Phase 6, `../testing/reliability-matrix.md`).
 
 ## 6. Offer directions
 
@@ -117,10 +126,11 @@ close code instead of an `error` message.
 | close code | meaning | guidance shown |
 |---|---|---|
 | 4001 | token missing from `?token=` | "This page needs a pairing token. Scan the QR code in AudioBridge or open the full URL it shows." |
-| 4002 | token wrong | "Pairing failed" with detail "wrong token" |
+| 4002 | token wrong | "Pairing failed" with detail "wrong token" — or, if the receiver was previously connected, "The server restarted. Scan the QR code again to reconnect." |
+| 4003 | session timeout (no heartbeat) | treated as a dead connection: auto-reconnect |
 
-The receiver page shows `Pairing failed: <reason>` for these codes and does not auto-retry; the user
-can tap Try again.
+The receiver page shows `Pairing failed: <reason>` for 4001/4002 and does not auto-retry; the user
+can tap Try again. Any other close (including 4003) triggers the auto-reconnect flow (§5).
 
 Errors after pairing are JSON with `type: "error"`, a human-readable `message`, and an optional
 stable `code` for programmatic handling. Non-exhaustive taxonomy:

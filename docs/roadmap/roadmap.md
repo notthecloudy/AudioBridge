@@ -128,7 +128,7 @@ Status: Not started (may start in parallel with Phase 4 once `/receiver` exists 
 
 ## Phase 6 - Reliability testing
 
-Status: Not started.
+Status: **Tested** (Phase 6). Results and decisions in `../testing/reliability-matrix.md`.
 
 **Scope**
 - Reconnect: WebSocket drop mid-session, phone background/foreground, PC app restart.

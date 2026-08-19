@@ -5,7 +5,7 @@ export type ServerMessage =
       channels: number
       chunk_frames: number
       buffer_ms: number
-      ptime: 20 | 10
+      ptime: 20 | 10 | 5
       mode: 'stable' | 'low_latency' | 'ultra'
     }
   | { type: 'answer'; sdp: string }
@@ -24,11 +24,19 @@ export type ServerMessage =
   | { type: 'disconnect' }
   | { type: 'device_changed' }
 
+export interface LatencyReportMessage {
+  type: 'latency_report'
+  network_ms: number | null
+  jitter_buffer_ms: number | null
+  packet_loss_percent: number | null
+}
+
 export type ClientMessage =
   | { type: 'offer'; sdp: string }
   | { type: 'ice'; candidate: RTCIceCandidateInit }
   | { type: 'identify'; device: string }
   | { type: 'latency'; ms: number }
+  | LatencyReportMessage
 
 export interface SignalingCloseInfo {
   code: number

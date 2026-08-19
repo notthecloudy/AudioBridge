@@ -10,6 +10,12 @@
 //!   `--ui`  open the desktop UI in a native WebView2 window (wry) instead of
 //!           a browser tab; the window closes the app
 //!
+//! Test mode:
+//!   `--capture-wav <path>`  capture the raw WASAPI loopback stream to a WAV
+//!                           file (32-bit IEEE float), then exit
+//!   `--capture-seconds <n>` with `--capture-wav`: capture for n seconds
+//!                           (default: until the stream errors)
+//!
 //! On normal startup the server checks for the rule and adds it if missing
 //! (best-effort; one UAC prompt on first run).
 
@@ -51,6 +57,11 @@ fn main() -> ExitCode {
         } else {
             ExitCode::FAILURE
         };
+    }
+
+    // Test mode: capture the raw loopback stream to a WAV file, then exit.
+    if let Some(path) = capture_wav_path(&args) {
+        return run_capture_wav(&args, path);
     }
 
     let port = parse_port();
@@ -186,8 +197,70 @@ options:
   --port N             listen port (default 8765)
   --ui                 open the desktop UI in a native window (WebView2), then exit when it closes
   --install-firewall   add the inbound allow firewall rule (UAC prompt), then exit
-  --remove-firewall    remove the firewall rule (UAC prompt), then exit"
+  --remove-firewall    remove the firewall rule (UAC prompt), then exit
+  --capture-wav PATH   capture the raw loopback stream to a WAV file, then exit
+  --capture-seconds N  with --capture-wav: capture for N seconds (default: until the stream errors)"
     );
+}
+
+/// Parse `--capture-wav <path>`; returns the path when present.
+fn capture_wav_path(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--capture-wav" {
+            i += 1;
+            return match args.get(i) {
+                Some(p) => Some(p.clone()),
+                None => {
+                    eprintln!("error: missing value for --capture-wav");
+                    print_usage();
+                    std::process::exit(2);
+                }
+            };
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parse `--capture-seconds <n>`; returns the duration in seconds when present.
+fn parse_capture_seconds(args: &[String]) -> Option<u64> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--capture-seconds" {
+            i += 1;
+            return match args.get(i).and_then(|v| v.parse().ok()) {
+                Some(s) => Some(s),
+                None => {
+                    eprintln!("error: invalid or missing value for --capture-seconds");
+                    print_usage();
+                    std::process::exit(2);
+                }
+            };
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Run the WAV capture test mode (blocking) and exit.
+fn run_capture_wav(args: &[String], path: String) -> ExitCode {
+    let duration = parse_capture_seconds(args).map(std::time::Duration::from_secs);
+    println!("capturing loopback audio to {path}");
+    match duration {
+        Some(d) => println!("  duration: {}s", d.as_secs()),
+        None => println!("  duration: until the stream errors or the process is stopped"),
+    }
+    match audiobridge_audio::wav::capture_to_wav(std::path::Path::new(&path), duration) {
+        Ok(frames) => {
+            println!("capture complete: {frames} frames written to {path}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn parse_port() -> u16 {

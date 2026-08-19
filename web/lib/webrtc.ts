@@ -1,7 +1,7 @@
 import type { SignalingClient } from './ws'
 
 export interface ReceiverPeerOptions {
-  /** packet time in ms (20 stable / 10 low-latency) */
+  /** packet time in ms (20 stable / 10 low-latency / 5 ultra) */
   ptime: number
   onTrack: (stream: MediaStream) => void
   onError: (err: unknown) => void
@@ -41,11 +41,13 @@ export function createReceiverPeer(client: SignalingClient, opts: ReceiverPeerOp
 export interface LatencySample {
   rtt: number | null
   jitter: number | null
+  packetLossPercent: number | null
 }
 
 /**
- * Polls getStats once a second, computes rtt/2 + jitter + ptime + 30ms,
+ * Polls getStats once a second, computes rtt/2 + jitter + ptime,
  * keeps a rolling window of 10 and reports the p95. Returns a stop function.
+ * No fabricated values — ptime is the known frame duration.
  */
 export function startLatencyReport(
   pc: RTCPeerConnection,
@@ -61,6 +63,7 @@ export function startLatencyReport(
         const stats = await pc.getStats()
         let rtt: number | null = null
         let jitter: number | null = null
+        let packetLossPercent: number | null = null
 
         stats.forEach((s) => {
           if (s.type === 'candidate-pair') {
@@ -70,17 +73,27 @@ export function startLatencyReport(
             }
           }
           if (s.type === 'inbound-rtp') {
-            const rtp = s as unknown as { jitterBufferDelay?: number; jitterBufferEmittedCount?: number }
+            const rtp = s as unknown as {
+              jitterBufferDelay?: number
+              jitterBufferEmittedCount?: number
+              packetsLost?: number
+              packetsReceived?: number
+            }
             if (rtp.jitterBufferDelay !== undefined && rtp.jitterBufferEmittedCount) {
               jitter = rtp.jitterBufferDelay / rtp.jitterBufferEmittedCount
+            }
+            if (rtp.packetsLost !== undefined && rtp.packetsReceived !== undefined) {
+              const lost = rtp.packetsLost
+              const received = rtp.packetsReceived
+              packetLossPercent = lost + received > 0 ? (lost / (lost + received)) * 100 : 0
             }
           }
         })
 
-        onSample?.({ rtt, jitter })
+        onSample?.({ rtt, jitter, packetLossPercent })
 
         if (rtt != null || jitter != null) {
-          const latency = (rtt ?? 0) / 2 + (jitter ?? 0) + ptime / 1000 + 0.03
+          const latency = (rtt ?? 0) / 2 + (jitter ?? 0) + ptime / 1000
           samples.push(latency)
           if (samples.length > 10) samples.shift()
           const sorted = [...samples].sort((a, b) => a - b)

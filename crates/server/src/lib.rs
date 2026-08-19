@@ -49,8 +49,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use audiobridge_audio::{CaptureStats, CaptureTimestamp, CapturedAudioChunk};
 use audiobridge_audio::capture::{compute_peak, compute_rms};
+use audiobridge_audio::{CaptureStats, CaptureTimestamp, CapturedAudioChunk};
 use axum::Router;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Json, Query, State};
@@ -531,10 +531,7 @@ fn latency_breakdown_json(state: &AppState) -> serde_json::Value {
         .processing_ms
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let encoding_ms = *state
-        .encoding_ms
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let encoding_ms = *state.encoding_ms.lock().unwrap_or_else(|e| e.into_inner());
     let network_ms = *state.network_ms.lock().unwrap_or_else(|e| e.into_inner());
     let jitter_buffer_ms = *state
         .jitter_buffer_ms
@@ -1038,10 +1035,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, token: Optio
         .processing_ms
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
-    *state
-        .encoding_ms
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
+    *state.encoding_ms.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *state
         .jitter_buffer_ms
         .lock()
@@ -1352,9 +1346,7 @@ fn build_capture_stream(
         let rms = compute_rms(data);
         let peak = compute_peak(data);
         let timestamp = info.timestamp();
-        let capture_to_callback = timestamp
-            .callback
-            .checked_duration_since(timestamp.capture);
+        let capture_to_callback = timestamp.callback.checked_duration_since(timestamp.capture);
         let capture_latency_ms = capture_to_callback.map(|d| d.as_secs_f64() * 1000.0);
         s.frames += u64::from(frames);
         s.last_frame_frames = frames;

@@ -2,14 +2,24 @@
 
 import type { ReactNode } from 'react'
 import { cn } from '@/lib/cn'
-import { fmtBitrate, fmtChannels, fmtLevel, fmtMode, fmtSampleRate } from '@/lib/format'
+import { fmtBitrate, fmtChannels, fmtDb, fmtMode, fmtMs, fmtSampleRate } from '@/lib/format'
 import type { Status } from '@/lib/api'
 
 interface DiagnosticsPanelProps {
   status: Status | null
 }
 
-function Row({ label, value, bar }: { label: string; value: string; bar?: number }) {
+function Row({
+  label,
+  value,
+  bar,
+  muted,
+}: {
+  label: string
+  value: string
+  bar?: number
+  muted?: boolean
+}) {
   return (
     <div className="flex items-center justify-between gap-4 px-4 py-2.5">
       <span className="text-[13px] text-sub">{label}</span>
@@ -22,7 +32,14 @@ function Row({ label, value, bar }: { label: string; value: string; bar?: number
             />
           </span>
         ) : null}
-        <span className="min-w-[72px] text-right text-[13px] font-medium tabular-nums">{value}</span>
+        <span
+          className={cn(
+            'min-w-[96px] whitespace-nowrap text-right text-[13px] tabular-nums',
+            muted ? 'text-dim' : 'font-medium',
+          )}
+        >
+          {value}
+        </span>
       </span>
     </div>
   )
@@ -36,6 +53,19 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
     </section>
   )
 }
+
+/** Latency stages reported by the server. A null value means "not measured". */
+const LATENCY_STAGES = [
+  { label: 'Capture', key: 'capture_ms' },
+  { label: 'Processing', key: 'processing_ms' },
+  { label: 'Encoding', key: 'encoding_ms' },
+  { label: 'Network', key: 'network_ms' },
+  { label: 'Jitter Buffer', key: 'jitter_buffer_ms' },
+  { label: 'WebRTC Receive', key: 'webrtc_receive_ms' },
+  { label: 'Audio Output', key: 'audio_output_ms' },
+  { label: 'Receiver', key: 'receiver_ms' },
+  { label: 'Total', key: 'total_ms' },
+] as const
 
 export function DiagnosticsPanel({ status }: DiagnosticsPanelProps) {
   const connected = status?.connected ?? null
@@ -66,19 +96,43 @@ export function DiagnosticsPanel({ status }: DiagnosticsPanelProps) {
         <Section title="Performance">
           <Row
             label="Latency"
-            value={connected?.latency_ms != null ? `${Math.round(connected.latency_ms)} ms` : '—'}
+            value={connected?.latency_ms != null ? fmtMs(connected.latency_ms) : '—'}
           />
-          <Row label="RMS" value={stats ? fmtLevel(stats.rms) : '—'} bar={stats?.rms} />
-          <Row label="Peak" value={stats ? fmtLevel(stats.peak) : '—'} bar={stats?.peak} />
-          <Row label="Dropouts" value={stats ? String(stats.dropouts) : '—'} />
-          <Row label="Dropped" value={stats ? String(stats.dropped) : '—'} />
+          <Row
+            label="Packet Loss"
+            value={
+              connected?.packet_loss_percent != null
+                ? `${connected.packet_loss_percent.toFixed(1)}%`
+                : 'Not measured'
+            }
+            muted={connected?.packet_loss_percent == null}
+          />
+          <Row
+            label="Jitter Buffer"
+            value={
+              connected?.jitter_buffer_ms != null ? fmtMs(connected.jitter_buffer_ms) : 'Not measured'
+            }
+            muted={connected?.jitter_buffer_ms == null}
+          />
+          <Row label="Audio Dropouts" value={stats ? String(stats.audio_dropouts) : '—'} />
+          <Row label="Queue drops" value={stats ? String(stats.capture_queue_drops) : '—'} />
+          <Row label="RMS" value={stats ? fmtDb(stats.rms) : '—'} bar={stats?.rms} />
+          <Row label="Peak" value={stats ? fmtDb(stats.peak) : '—'} bar={stats?.peak} />
         </Section>
 
         <Section title="Latency Breakdown">
-          <Row label="Capture" value={breakdown?.capture_ms != null ? `${Math.round(breakdown.capture_ms)} ms` : '—'} />
-          <Row label="Network" value={breakdown?.network_ms != null ? `${Math.round(breakdown.network_ms)} ms` : '—'} />
-          <Row label="Receiver" value={breakdown?.receiver_ms != null ? `${Math.round(breakdown.receiver_ms)} ms` : '—'} />
-          <Row label="Total" value={breakdown?.total_ms != null ? `${Math.round(breakdown.total_ms)} ms` : '—'} />
+          {LATENCY_STAGES.map((stage) => {
+            const ms = breakdown?.[stage.key]
+            const measured = ms != null
+            return (
+              <Row
+                key={stage.key}
+                label={stage.label}
+                value={measured ? fmtMs(ms) : 'Not measured'}
+                muted={!measured}
+              />
+            )
+          })}
         </Section>
 
         <p className={cn('mt-6 text-[12px] text-dim')}>

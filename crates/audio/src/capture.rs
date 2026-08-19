@@ -108,6 +108,8 @@ pub enum CaptureError {
     Play(cpal::Error),
     /// A runtime stream error was reported by the audio callback.
     Stream(cpal::Error),
+    /// Failed to open, write, or patch the WAV file.
+    Io(std::io::Error),
 }
 
 impl fmt::Display for CaptureError {
@@ -119,6 +121,7 @@ impl fmt::Display for CaptureError {
             CaptureError::BuildStream(e) => write!(f, "failed to build capture stream: {e}"),
             CaptureError::Play(e) => write!(f, "failed to start capture stream: {e}"),
             CaptureError::Stream(e) => write!(f, "capture stream error: {e}"),
+            CaptureError::Io(e) => write!(f, "WAV file I/O error: {e}"),
         }
     }
 }
@@ -130,6 +133,7 @@ impl Error for CaptureError {
             CaptureError::BuildStream(e) | CaptureError::Play(e) | CaptureError::Stream(e) => {
                 Some(e)
             }
+            CaptureError::Io(e) => Some(e),
         }
     }
 }

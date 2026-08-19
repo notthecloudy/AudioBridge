@@ -14,12 +14,22 @@ export interface Stats {
   rms: number
   peak: number
   dropouts: number
+  /** Stream-error (audio dropout) counter — same value as `dropouts`. */
+  audio_dropouts: number
+  /** Chunks dropped because the encode queue was full. */
+  capture_queue_drops: number
+  /** Legacy alias of `capture_queue_drops`. */
   dropped: number
 }
 
 export interface LatencyBreakdown {
   capture_ms: number | null
+  processing_ms: number | null
+  encoding_ms: number | null
   network_ms: number | null
+  webrtc_receive_ms: number | null
+  jitter_buffer_ms: number | null
+  audio_output_ms: number | null
   receiver_ms: number | null
   total_ms: number | null
 }
@@ -27,6 +37,8 @@ export interface LatencyBreakdown {
 export interface ConnectedDevice {
   device: string
   latency_ms?: number | null
+  jitter_buffer_ms?: number | null
+  packet_loss_percent?: number | null
   latency_breakdown?: LatencyBreakdown | null
 }
 

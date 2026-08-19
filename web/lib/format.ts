@@ -17,8 +17,17 @@ export function fmtChannels(n: number): string {
   return `${n} (Stereo)`
 }
 
-export function fmtLevel(v: number): string {
-  return v.toFixed(3)
+/**
+ * Linear amplitude (0..1) → decibels relative to full scale.
+ * Silence (0) renders as −∞ dBFS.
+ */
+export function fmtDb(v: number): string {
+  if (!Number.isFinite(v) || v <= 0) return '-∞ dBFS'
+  return `${(20 * Math.log10(v)).toFixed(1)} dBFS`
+}
+
+export function fmtMs(v: number): string {
+  return `${Math.round(v)} ms`
 }
 
 const MODE_LABELS = {

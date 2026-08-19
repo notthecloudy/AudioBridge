@@ -1,0 +1,304 @@
+//! WAV file capture for fidelity inspection.
+//!
+//! This module provides a test-mode capture that writes the raw WASAPI
+//! loopback stream to a standard RIFF/WAVE file so it can be inspected
+//! independently of the WebRTC pipeline — any WAV reader (e.g. Python's
+//! `wave` module) can open it.
+//!
+//! Samples are written as 32-bit IEEE float (`WAVE_FORMAT_IEEE_FLOAT = 3`),
+//! interleaved, exactly as the cpal callback delivers them: no conversion, no
+//! resampling, no dithering. The header declares the device's actual mix
+//! format (typically 48 kHz stereo on Windows), which is what loopback
+//! actually delivers.
+
+use std::fs::File;
+use std::io::{Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+use crate::capture::CaptureError;
+
+/// Write a RIFF/WAVE header for interleaved samples.
+///
+/// `bits_per_sample` selects the format tag: 32/64 → IEEE float (3),
+/// anything else → PCM (1). The RIFF size (offset 4) and `data` chunk size
+/// (offset 40) are written as placeholders (0) and must be patched with
+/// [`patch_wav_sizes`] once the sample data has been written.
+pub fn write_wav_header(
+    file: &mut impl Write,
+    sample_rate: u32,
+    channels: u16,
+    bits_per_sample: u16,
+) -> std::io::Result<()> {
+    let format_tag: u16 = match bits_per_sample {
+        32 | 64 => 3, // WAVE_FORMAT_IEEE_FLOAT
+        _ => 1,       // WAVE_FORMAT_PCM
+    };
+    let block_align = channels * bits_per_sample / 8;
+    let byte_rate = sample_rate * u32::from(block_align);
+
+    file.write_all(b"RIFF")?;
+    file.write_all(&0u32.to_le_bytes())?; // RIFF size placeholder
+    file.write_all(b"WAVE")?;
+    file.write_all(b"fmt ")?;
+    file.write_all(&16u32.to_le_bytes())?; // fmt chunk size (PCM / IEEE float)
+    file.write_all(&format_tag.to_le_bytes())?;
+    file.write_all(&channels.to_le_bytes())?;
+    file.write_all(&sample_rate.to_le_bytes())?;
+    file.write_all(&byte_rate.to_le_bytes())?;
+    file.write_all(&block_align.to_le_bytes())?;
+    file.write_all(&bits_per_sample.to_le_bytes())?;
+    file.write_all(b"data")?;
+    file.write_all(&0u32.to_le_bytes())?; // data chunk size placeholder
+    Ok(())
+}
+
+/// Patch the RIFF size (offset 4) and `data` chunk size (offset 40) after the
+/// sample data has been written. `data_len` is the byte length of the sample
+/// data; the RIFF size becomes `data_len + 36` (file size minus 8).
+pub fn patch_wav_sizes(file: &mut (impl Write + Seek), data_len: u32) -> std::io::Result<()> {
+    file.seek(SeekFrom::Start(4))?;
+    file.write_all(&(data_len + 36).to_le_bytes())?;
+    file.seek(SeekFrom::Start(40))?;
+    file.write_all(&data_len.to_le_bytes())?;
+    Ok(())
+}
+
+/// Capture the default loopback stream to a WAV file.
+///
+/// Opens the default output device (WASAPI loopback via cpal — the same
+/// device/config selection logic as [`crate::capture::CaptureStream::start`]),
+/// writes a 32-bit IEEE float WAV header declaring the device's mix format,
+/// then streams f32 samples straight to the file. Runs for `duration` if
+/// given; otherwise until the stream errors. Returns the number of frames
+/// written.
+pub fn capture_to_wav(path: &Path, duration: Option<Duration>) -> Result<u64, CaptureError> {
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or(CaptureError::NoOutputDevice)?;
+
+    let device_description = device
+        .description()
+        .map(|d| d.to_string())
+        .unwrap_or_else(|_| "unknown device".to_string());
+
+    let supported = device
+        .default_output_config()
+        .map_err(CaptureError::BuildStream)?;
+    let stream_config: cpal::StreamConfig = supported.into();
+    let sample_rate = stream_config.sample_rate;
+    let channels = stream_config.channels;
+    let bits_per_sample = 32u16;
+
+    tracing::info!(
+        device = %device_description,
+        sample_rate,
+        channels,
+        bits_per_sample,
+        "capturing loopback to WAV"
+    );
+
+    let mut file = File::create(path).map_err(CaptureError::Io)?;
+    write_wav_header(&mut file, sample_rate, channels, bits_per_sample)
+        .map_err(CaptureError::Io)?;
+
+    let buffer: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+    let frames: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
+    let stop: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+
+    let buffer_cb = Arc::clone(&buffer);
+    let frames_cb = Arc::clone(&frames);
+    let channels_cb = channels as usize;
+    let data_cb = move |data: &[f32], _info: &cpal::InputCallbackInfo| {
+        let mut buf = buffer_cb.lock().unwrap_or_else(|e| e.into_inner());
+        buf.extend_from_slice(data);
+        frames_cb.fetch_add((data.len() / channels_cb) as u64, Ordering::Relaxed);
+    };
+
+    let stop_err = Arc::clone(&stop);
+    let err_cb = move |err: cpal::Error| {
+        tracing::warn!(error = %err, kind = ?err.kind(), "capture stream error");
+        stop_err.store(true, Ordering::Relaxed);
+    };
+
+    let stream = device
+        .build_input_stream::<f32, _, _>(stream_config, data_cb, err_cb, None)
+        .map_err(CaptureError::BuildStream)?;
+    stream.play().map_err(CaptureError::Play)?;
+
+    // Writer thread: drain the shared buffer to the file. It checks the buffer
+    // before the stop flag, so everything captured before the stop is flushed.
+    let writer_buffer = Arc::clone(&buffer);
+    let writer_stop = Arc::clone(&stop);
+    let writer = std::thread::spawn(move || -> (std::io::Result<()>, File) {
+        let mut file = file;
+        loop {
+            let chunk: Option<Vec<f32>> = {
+                let mut buf = writer_buffer.lock().unwrap_or_else(|e| e.into_inner());
+                if buf.is_empty() {
+                    None
+                } else {
+                    Some(std::mem::take(&mut *buf))
+                }
+            };
+            match chunk {
+                Some(chunk) => {
+                    if let Err(e) = file.write_all(&f32_to_le_bytes(&chunk)) {
+                        return (Err(e), file);
+                    }
+                }
+                None if writer_stop.load(Ordering::Relaxed) => break,
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        (Ok(()), file)
+    });
+
+    if let Some(d) = duration {
+        std::thread::sleep(d);
+    } else {
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    // Stop the callback before signalling the writer so nothing is lost.
+    let _ = stream.pause();
+    stop.store(true, Ordering::Relaxed);
+
+    let (write_result, mut file) = writer
+        .join()
+        .map_err(|_| CaptureError::Io(std::io::Error::other("WAV writer thread panicked")))?;
+    write_result.map_err(CaptureError::Io)?;
+
+    // Final drain for any samples appended between the writer's last check and
+    // the stream pause completing.
+    {
+        let buf = buffer.lock().unwrap_or_else(|e| e.into_inner());
+        if !buf.is_empty() {
+            file.write_all(&f32_to_le_bytes(&buf))
+                .map_err(CaptureError::Io)?;
+        }
+    }
+
+    let data_len = file
+        .stream_position()
+        .map_err(CaptureError::Io)?
+        .saturating_sub(44) as u32;
+    patch_wav_sizes(&mut file, data_len).map_err(CaptureError::Io)?;
+    file.flush().map_err(CaptureError::Io)?;
+
+    Ok(frames.load(Ordering::Relaxed))
+}
+
+/// Convert interleaved f32 samples to little-endian bytes (WAV is LE).
+fn f32_to_le_bytes(samples: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(samples.len() * 4);
+    for s in samples {
+        bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Parse the fixed 44-byte header, asserting the magic and chunk IDs.
+    /// Returns (riff_size, format_tag, channels, bits, sample_rate, data_size).
+    fn parse_header(bytes: &[u8]) -> (u32, u16, u16, u16, u32, u32) {
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        assert_eq!(&bytes[12..16], b"fmt ");
+        assert_eq!(&bytes[36..40], b"data");
+        let riff_size = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let format_tag = u16::from_le_bytes(bytes[20..22].try_into().unwrap());
+        let channels = u16::from_le_bytes(bytes[22..24].try_into().unwrap());
+        let sample_rate = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        let bits = u16::from_le_bytes(bytes[34..36].try_into().unwrap());
+        let data_size = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
+        (
+            riff_size,
+            format_tag,
+            channels,
+            bits,
+            sample_rate,
+            data_size,
+        )
+    }
+
+    #[test]
+    fn header_writes_ieee_float_48k_stereo() {
+        let mut buf = Vec::new();
+        write_wav_header(&mut buf, 48_000, 2, 32).unwrap();
+        assert_eq!(buf.len(), 44);
+        let (riff_size, format_tag, channels, bits, sample_rate, data_size) = parse_header(&buf);
+        assert_eq!(riff_size, 0); // placeholder until patched
+        assert_eq!(format_tag, 3); // WAVE_FORMAT_IEEE_FLOAT
+        assert_eq!(channels, 2);
+        assert_eq!(bits, 32);
+        assert_eq!(sample_rate, 48_000);
+        assert_eq!(data_size, 0); // placeholder until patched
+        // fmt chunk size
+        assert_eq!(u32::from_le_bytes(buf[16..20].try_into().unwrap()), 16);
+        // byte rate = 48000 * 2 * 4
+        assert_eq!(u32::from_le_bytes(buf[28..32].try_into().unwrap()), 384_000);
+        // block align = 2 * 4
+        assert_eq!(u16::from_le_bytes(buf[32..34].try_into().unwrap()), 8);
+    }
+
+    #[test]
+    fn header_writes_pcm_16bit_mono() {
+        let mut buf = Vec::new();
+        write_wav_header(&mut buf, 44_100, 1, 16).unwrap();
+        let (_, format_tag, channels, bits, sample_rate, _) = parse_header(&buf);
+        assert_eq!(format_tag, 1); // WAVE_FORMAT_PCM
+        assert_eq!(channels, 1);
+        assert_eq!(bits, 16);
+        assert_eq!(sample_rate, 44_100);
+        // byte rate = 44100 * 1 * 2
+        assert_eq!(u32::from_le_bytes(buf[28..32].try_into().unwrap()), 88_200);
+        // block align = 1 * 2
+        assert_eq!(u16::from_le_bytes(buf[32..34].try_into().unwrap()), 2);
+    }
+
+    #[test]
+    fn patch_sizes_fixes_riff_and_data_chunks() {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        write_wav_header(&mut buf, 48_000, 2, 32).unwrap();
+        // 100 frames of stereo float = 100 * 2 * 4 = 800 bytes.
+        let data_len = 800u32;
+        buf.write_all(&[0u8; 800]).unwrap();
+        patch_wav_sizes(&mut buf, data_len).unwrap();
+        let bytes = buf.into_inner();
+        let (riff_size, _, _, _, _, data_size) = parse_header(&bytes);
+        assert_eq!(data_size, 800);
+        assert_eq!(riff_size, 800 + 36);
+        assert_eq!(bytes.len(), 44 + 800);
+    }
+
+    #[test]
+    fn round_trip_matches_python_wave_layout() {
+        // Layout Python's `wave` module expects: RIFF/WAVE, fmt(16), data.
+        let mut buf = std::io::Cursor::new(Vec::new());
+        write_wav_header(&mut buf, 48_000, 2, 32).unwrap();
+        let data: Vec<f32> = vec![0.5, -0.5, 0.25, -0.25];
+        let data_bytes = f32_to_le_bytes(&data);
+        let data_len = data_bytes.len() as u32;
+        buf.write_all(&data_bytes).unwrap();
+        patch_wav_sizes(&mut buf, data_len).unwrap();
+        let bytes = buf.into_inner();
+        assert_eq!(bytes.len(), 44 + data_bytes.len());
+        // The f32 samples must round-trip byte-for-byte.
+        let mut samples = Vec::new();
+        for chunk in bytes[44..].chunks_exact(4) {
+            samples.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        assert_eq!(samples, data);
+    }
+}

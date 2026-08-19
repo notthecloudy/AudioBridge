@@ -5,10 +5,12 @@
 //! the audio currently being rendered through that device
 //! (`AUDCLNT_STREAMFLAGS_LOOPBACK`).
 
-pub mod capture;
 pub mod analysis;
+pub mod capture;
+pub mod wav;
 
 pub use capture::{
     AudioCapture, CaptureConfig, CaptureError, CaptureFormat, CaptureStats, CaptureStream,
     CaptureTimestamp, CapturedAudioChunk,
 };
+pub use wav::{capture_to_wav, patch_wav_sizes, write_wav_header};

@@ -136,6 +136,14 @@ export function ReceiverApp({ token }: { token: string }) {
                 setLatency(ms)
                 client.send({ type: 'latency', ms })
               },
+              (sample) => {
+                client.send({
+                  type: 'latency_report',
+                  network_ms: sample.rtt != null ? sample.rtt / 2 : null,
+                  jitter_buffer_ms: sample.jitter,
+                  packet_loss_percent: sample.packetLossPercent,
+                })
+              },
             )
           },
           onError: () => {

@@ -151,8 +151,8 @@ pub fn tone_amplitude(samples: &[f32], sample_rate: u32, channels: u16, frequenc
     let mut im = 0.0f64;
     for (i, frame) in samples.chunks_exact(channels_usize).enumerate() {
         let mono = frame.iter().copied().sum::<f32>() / channels_usize as f32;
-        let phase = 2.0 * std::f64::consts::PI * frequency_hz as f64 * i as f64
-            / sample_rate as f64;
+        let phase =
+            2.0 * std::f64::consts::PI * frequency_hz as f64 * i as f64 / sample_rate as f64;
         re += f64::from(mono) * phase.cos();
         im -= f64::from(mono) * phase.sin();
     }

@@ -1,14 +1,34 @@
 # Roadmap
 
-Status: tracking document; phase statuses reflect 2026-08-18.
+Status: tracking document; phase statuses reflect 2026-08-19.
 Related: `../architecture/overview.md`, `../architecture/audio-pipeline.md`,
-`../architecture/networking.md`, `../architecture/signaling.md`, `../architecture/security.md`,
+`../architecture/audio-engine.md`, `../architecture/networking.md`, `../architecture/signaling.md`,
+`../architecture/security.md`, `../architecture/diagnostics.md`,
+`../architecture/fidelity-verification.md`, `../architecture/latency.md`,
+`../architecture/testing-matrix.md`, `../architecture/final-report.md`,
 `../decisions/ADR-001-desktop-stack.md`, `../decisions/ADR-002-webrtc-transport.md`,
 `../decisions/ADR-003-device-discovery.md`.
 
 Phases 1-7 are sequential and each is gated on the previous phase's exit criteria, with one
 exception: UI polish (Phase 5) may start in parallel with Phase 4 once `/receiver` exists in minimal
 form.
+
+## Engineering brief verification phases (post-Phase 7)
+
+Status: **Complete** (2026-08-19). Additional verification work requested after the roadmap phases
+landed. Results are documented in the architecture docs linked above.
+
+| Step | Status | Evidence |
+|---|---|---|
+| Instrumentation | **Complete** | 9-stage `latency_breakdown` in `/api/status`; only measured stages populated, rest null (`../architecture/network-protocol.md` §5, `../architecture/diagnostics.md`) |
+| Diagnostics | **Complete** | `--analyze-wav`, per-second stats, dBFS display, "Not measured" policy (`../architecture/diagnostics.md`) |
+| Fidelity verification | **Complete** | Opus round-trip frequency response per mode, stereo separation, gain; no bass attenuation in any mode (`../architecture/fidelity-verification.md`) |
+| Capture-path verification | **Complete** | `--sweep-test` loopback measurement: flat 20 Hz-20 kHz, 0.00 dB at all 13 frequencies (`../architecture/fidelity-verification.md` §5) |
+| Latency optimization | **Complete** | `capture_ms` wiring fixed (WASAPI timestamp inversion), 5 ms buffer requested with fallback, measured 14.9-16.2 ms capture; receiver estimate 49/39/34 ms across modes (`../architecture/latency.md`) |
+
+**Cross-platform gating status**: all verification above is Windows-only (WASAPI). macOS/Linux
+backends build but are **Not yet tested** for audio; audio-dependent tests are excluded from CI
+(`../architecture/testing-matrix.md` §2-3).
 
 ## Phase 0 - Research and documentation
 

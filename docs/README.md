@@ -15,11 +15,18 @@ Findings from Phase 0 research. Each file records what was verified, sources, da
 System-level design documents.
 
 - `overview.md`
-- `audio-pipeline.md`
+- `audio-pipeline.md` — design of the capture/encode pipeline
+- `audio-engine.md` — implemented capture engine, Opus modes, WAV test modes
 - `networking.md`
+- `network-protocol.md` — WebRTC/WebSocket protocol, pairing, latency breakdown
 - `signaling.md`
 - `security.md`
 - `technology-selection.md`
+- `diagnostics.md` — what is measured and how, "Not measured" policy
+- `fidelity-verification.md` — measured Opus/capture frequency response
+- `latency.md` — measured end-to-end latency breakdown
+- `testing-matrix.md` — test suites, platform matrix, manual procedures
+- `final-report.md` — engineering brief final report
 
 ## decisions/
 Architecture Decision Records (ADRs).

@@ -1,18 +1,39 @@
-//! AudioBridge CLI test tool.
+//! AudioBridge CLI test tool (Windows).
 //!
 //! Subcommands:
 //! - `devices` — enumerate output devices and their default configs
 //! - `capture [--seconds N]` — capture loopback audio for N seconds (default 10)
+//!
+//! The AudioBridge desktop shell is Windows-only by design (WebView2). On
+//! macOS/Linux this binary compiles as a no-op that prints a notice and exits
+//! 0, so the workspace builds everywhere without Windows-only dependencies.
 
 use std::process::ExitCode;
+
+#[cfg(windows)]
 use std::sync::Arc;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use anyhow::{Context, Result};
+#[cfg(windows)]
 use audiobridge_audio::{CaptureConfig, CaptureStream};
+#[cfg(windows)]
 use cpal::traits::{DeviceTrait, HostTrait};
 
+/// No-op entry point for non-Windows builds: the AudioBridge desktop shell
+/// requires Windows, so print a notice and exit successfully.
+#[cfg(not(windows))]
+fn main() -> ExitCode {
+    println!("AudioBridge desktop shell requires Windows");
+    ExitCode::SUCCESS
+}
+
+/// Windows entry point: the CLI test tool for the loopback capture pipeline.
+#[cfg(windows)]
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -61,6 +82,7 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(windows)]
 fn print_usage() {
     eprintln!(
         "usage: audiobridge <command> [options]
@@ -71,6 +93,7 @@ commands:
     );
 }
 
+#[cfg(windows)]
 fn parse_seconds(args: &[String]) -> std::result::Result<u64, String> {
     let mut seconds = 10u64;
     let mut i = 0;
@@ -92,6 +115,7 @@ fn parse_seconds(args: &[String]) -> std::result::Result<u64, String> {
     Ok(seconds)
 }
 
+#[cfg(windows)]
 fn run_devices() -> Result<()> {
     let host = cpal::default_host();
 
@@ -137,6 +161,7 @@ fn run_devices() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn run_capture(seconds: u64) -> Result<()> {
     let stream =
         CaptureStream::start(CaptureConfig::default()).context("starting loopback capture")?;

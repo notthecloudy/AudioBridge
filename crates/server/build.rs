@@ -24,24 +24,9 @@ fn main() {
     // the new files.
     println!("cargo:rerun-if-changed=../web/out");
 
-    // Embed Windows version info and the app icon into the .exe.
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        let mut res = winres::WindowsResource::new();
-        res.set_version_info(winres::VersionInfo::FILEVERSION, 0x0000_0001_0000_0000) // 0.1.0.0
-            .set_version_info(winres::VersionInfo::PRODUCTVERSION, 0x0000_0001_0000_0000) // 0.1.0.0
-            .set("ProductName", "AudioBridge")
-            .set(
-                "FileDescription",
-                "Stream PC audio to your phone on your LAN",
-            )
-            .set("OriginalFilename", "audiobridge-server.exe")
-            .set(
-                "LegalCopyright",
-                "Copyright (c) 2026 AudioBridge contributors",
-            )
-            .set_icon("assets/icon.ico");
-        res.compile().expect("failed to embed Windows resources");
-    }
+    // Embed Windows version info and the app icon into the .exe. No-op on
+    // macOS/Linux, where there is no .exe resource section to embed.
+    embed_windows_resources();
 
     println!("cargo:rerun-if-changed=assets/icon.ico");
 
@@ -90,3 +75,31 @@ fn fail(message: &str) -> ! {
     );
     std::process::exit(1);
 }
+
+/// Embed Windows version info and the app icon into the .exe.
+///
+/// `winres` is a Windows-only build dependency (see
+/// `[target.'cfg(windows)'.build-dependencies]` in Cargo.toml), so this
+/// function is only compiled when the build script itself runs on Windows.
+#[cfg(windows)]
+fn embed_windows_resources() {
+    let mut res = winres::WindowsResource::new();
+    res.set_version_info(winres::VersionInfo::FILEVERSION, 0x0000_0001_0000_0000) // 0.1.0.0
+        .set_version_info(winres::VersionInfo::PRODUCTVERSION, 0x0000_0001_0000_0000) // 0.1.0.0
+        .set("ProductName", "AudioBridge")
+        .set(
+            "FileDescription",
+            "Stream PC audio to your phone on your LAN",
+        )
+        .set("OriginalFilename", "audiobridge-server.exe")
+        .set(
+            "LegalCopyright",
+            "Copyright (c) 2026 AudioBridge contributors",
+        )
+        .set_icon("assets/icon.ico");
+    res.compile().expect("failed to embed Windows resources");
+}
+
+/// No-op on macOS/Linux: there is no .exe resource section to embed.
+#[cfg(not(windows))]
+fn embed_windows_resources() {}

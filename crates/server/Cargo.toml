@@ -24,16 +24,20 @@ tower-http = { version = "0.6", features = ["fs"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 webrtc.workspace = true
-wry = "0.56.1"
-tao = "0.36"
 rust-embed = { version = "8.12.0", features = ["mime-guess", "debug-embed"] }
 
+# Windows-only platform APIs: registry launch-at-startup (winreg) and the
+# native WebView2 desktop shell (`--ui`, wry/tao). On macOS/Linux the server
+# builds without these so no webkit2gtk/GTK system libraries are required.
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
+wry = "0.56.1"
+tao = "0.36"
 
 [dev-dependencies]
 futures-util = "0.3"
 tokio-tungstenite = "0.30"
 
-[build-dependencies]
+# winres embeds version info/icon into the .exe and only exists on Windows.
+[target.'cfg(windows)'.build-dependencies]
 winres = "0.1"

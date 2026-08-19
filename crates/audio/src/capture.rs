@@ -25,6 +25,7 @@
 //! Phase 1 only logs these errors and counts them as dropouts; a rebuild loop
 //! is future work.
 
+use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -94,6 +95,10 @@ pub trait AudioCapture {
     fn pause(&self) -> Result<(), CaptureError>;
     fn resume(&self) -> Result<(), CaptureError>;
     fn get_format(&self) -> CaptureFormat;
+    /// Read any captured frames accumulated since the last read, as interleaved
+    /// f32 samples in the stream's format. Returns an empty vec when no new
+    /// data is pending. Draining is destructive: each sample is returned once.
+    fn read_frames(&mut self) -> Result<Vec<f32>, CaptureError>;
     fn get_timestamp(&self) -> Option<CaptureTimestamp>;
 }
 
@@ -198,10 +203,62 @@ pub fn detect_dropout(prev_frame_frames: u32, cur_frame_frames: u32) -> bool {
         || (cur_frame_frames == 0 && prev_frame_frames > 0)
 }
 
+/// Bounded FIFO of interleaved f32 samples backing [`CaptureStream::read_frames`].
+///
+/// The data callback pushes captured samples; `read_frames` drains them. When
+/// the buffer is full the oldest samples are dropped so memory stays bounded
+/// even if the consumer stalls.
+#[derive(Debug)]
+struct SampleBuffer {
+    samples: VecDeque<f32>,
+    capacity: usize,
+}
+
+/// Capacity of the `read_frames` buffer: ~2 seconds of stereo at 48 kHz
+/// (192,000 interleaved samples ≈ 768 KiB).
+const READ_BUFFER_CAPACITY: usize = 48_000 * 2 * 2;
+
+impl SampleBuffer {
+    fn new(capacity: usize) -> Self {
+        Self {
+            samples: VecDeque::with_capacity(capacity.min(1024)),
+            capacity,
+        }
+    }
+
+    /// Append samples, dropping the oldest beyond `capacity` so the newest
+    /// samples are always kept.
+    fn push(&mut self, samples: &[f32]) {
+        if samples.len() >= self.capacity {
+            // The incoming slice alone fills (or exceeds) the buffer: keep
+            // only its tail.
+            self.samples.clear();
+            self.samples
+                .extend(&samples[samples.len() - self.capacity..]);
+            return;
+        }
+        let overflow = self
+            .samples
+            .len()
+            .saturating_add(samples.len())
+            .saturating_sub(self.capacity);
+        if overflow > 0 {
+            self.samples.drain(..overflow);
+        }
+        self.samples.extend(samples);
+    }
+
+    /// Take all buffered samples, leaving the buffer empty.
+    fn drain(&mut self) -> Vec<f32> {
+        self.samples.drain(..).collect()
+    }
+}
+
 /// A running WASAPI loopback capture stream.
 pub struct CaptureStream {
     stream: cpal::Stream,
     stats: Arc<Mutex<CaptureStats>>,
+    read_buffer: Arc<Mutex<SampleBuffer>>,
     config: CaptureConfig,
     device_description: String,
     stream_config: cpal::StreamConfig,
@@ -247,7 +304,12 @@ impl CaptureStream {
         let stats = Arc::new(Mutex::new(CaptureStats::default()));
         let channels = stream_config.channels as usize;
 
+        // Bounded read buffer for `read_frames`: ~2 seconds of stereo at
+        // 48 kHz. The data callback pushes; `read_frames` drains.
+        let read_buffer = Arc::new(Mutex::new(SampleBuffer::new(READ_BUFFER_CAPACITY)));
+
         let stats_cb = Arc::clone(&stats);
+        let read_buffer_cb = Arc::clone(&read_buffer);
         let data_cb = move |data: &[f32], info: &cpal::InputCallbackInfo| {
             let mut s = stats_cb.lock().unwrap_or_else(|e| e.into_inner());
             let frames = (data.len() / channels) as u32;
@@ -277,6 +339,11 @@ impl CaptureStream {
             if peak > s.peak_sample {
                 s.peak_sample = peak;
             }
+            drop(s);
+            read_buffer_cb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(data);
         };
 
         let stats_err = Arc::clone(&stats);
@@ -294,6 +361,7 @@ impl CaptureStream {
         Ok(Self {
             stream,
             stats,
+            read_buffer,
             config,
             device_description,
             stream_config,
@@ -350,6 +418,16 @@ impl CaptureStream {
     pub fn resume(&self) -> Result<(), CaptureError> {
         self.stream.play().map_err(CaptureError::Play)
     }
+
+    /// Read any captured frames accumulated since the last read, as
+    /// interleaved f32 samples in the stream's format. Returns an empty vec
+    /// when no new data is pending. Draining is destructive: each sample is
+    /// returned once. The buffer is bounded (~2 s of stereo at 48 kHz); when
+    /// the consumer stalls, the oldest samples are dropped.
+    pub fn read_frames(&mut self) -> Result<Vec<f32>, CaptureError> {
+        let mut buffer = self.read_buffer.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(buffer.drain())
+    }
 }
 
 impl AudioCapture for CaptureStream {
@@ -371,6 +449,10 @@ impl AudioCapture for CaptureStream {
 
     fn get_format(&self) -> CaptureFormat {
         self.format()
+    }
+
+    fn read_frames(&mut self) -> Result<Vec<f32>, CaptureError> {
+        CaptureStream::read_frames(self)
     }
 
     fn get_timestamp(&self) -> Option<CaptureTimestamp> {
@@ -489,6 +571,51 @@ mod tests {
         assert_eq!(stats.peak_sample, 0.0);
         assert_eq!(stats.capture_latency_ms, None);
         assert_eq!(stats.dropouts, 0);
+    }
+
+    #[test]
+    fn sample_buffer_drain_returns_samples_in_order() {
+        let mut buf = SampleBuffer::new(8);
+        buf.push(&[1.0, 2.0, 3.0]);
+        buf.push(&[4.0, 5.0]);
+        assert_eq!(buf.drain(), vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+        // Draining is destructive: a second read is empty.
+        assert!(buf.drain().is_empty());
+    }
+
+    #[test]
+    fn sample_buffer_drops_oldest_beyond_capacity() {
+        let mut buf = SampleBuffer::new(4);
+        buf.push(&[1.0, 2.0, 3.0]);
+        buf.push(&[4.0, 5.0, 6.0]);
+        // Capacity 4: the oldest two samples (1.0, 2.0) are dropped.
+        assert_eq!(buf.drain(), vec![3.0, 4.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn sample_buffer_single_push_larger_than_capacity_keeps_tail() {
+        let mut buf = SampleBuffer::new(4);
+        buf.push(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(buf.drain(), vec![3.0, 4.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn sample_buffer_empty_drain_is_empty() {
+        let mut buf = SampleBuffer::new(4);
+        assert!(buf.drain().is_empty());
+        buf.push(&[]);
+        assert!(buf.drain().is_empty());
+    }
+
+    #[test]
+    fn sample_buffer_round_trips_multiple_push_drain_cycles() {
+        let mut buf = SampleBuffer::new(6);
+        buf.push(&[1.0, 2.0]);
+        assert_eq!(buf.drain(), vec![1.0, 2.0]);
+        buf.push(&[3.0, 4.0, 5.0]);
+        buf.push(&[6.0]);
+        assert_eq!(buf.drain(), vec![3.0, 4.0, 5.0, 6.0]);
+        assert!(buf.drain().is_empty());
     }
 
     // Note: the task brief mentioned resampler paths (rubato `FftFixedIn` at

@@ -151,6 +151,64 @@ fn invalid(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
 }
 
+/// Timing of one tone segment in a generated sweep WAV.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SweepSegment {
+    /// Tone frequency in Hz.
+    pub frequency_hz: f32,
+    /// Frame index (per channel) where the tone starts.
+    pub start_frame: usize,
+    /// Frames (per channel) of tone in this segment.
+    pub tone_frames: usize,
+}
+
+/// Generate a frequency-sweep WAV file (16-bit PCM, stereo) with silence gaps
+/// between tone segments, and return the segment layout plus the exact f32
+/// samples (pre-quantization) for playback.
+///
+/// Each tone is `tone_seconds` long at `amplitude` (both channels identical),
+/// followed by `silence_seconds` of silence. The file is 16-bit PCM (format
+/// tag 1) so any player can open it.
+pub fn generate_sweep_wav(
+    path: &Path,
+    sample_rate: u32,
+    frequencies: &[f32],
+    tone_seconds: f32,
+    silence_seconds: f32,
+    amplitude: f32,
+) -> std::io::Result<(Vec<SweepSegment>, Vec<f32>)> {
+    let tone_frames = (sample_rate as f32 * tone_seconds).round().max(1.0) as usize;
+    let silence_frames = (sample_rate as f32 * silence_seconds).round().max(0.0) as usize;
+    let mut segments = Vec::with_capacity(frequencies.len());
+    let mut samples = Vec::new();
+    let mut frame = 0usize;
+    for &freq in frequencies {
+        segments.push(SweepSegment {
+            frequency_hz: freq,
+            start_frame: frame,
+            tone_frames,
+        });
+        for i in 0..tone_frames {
+            let t = i as f32 / sample_rate as f32;
+            let s = (2.0 * std::f32::consts::PI * freq * t).sin() * amplitude;
+            samples.push(s);
+            samples.push(s);
+        }
+        frame += tone_frames;
+        samples.resize(samples.len() + silence_frames * 2, 0.0);
+        frame += silence_frames;
+    }
+
+    let mut file = File::create(path)?;
+    write_wav_header(&mut file, sample_rate, 2, 16)?;
+    for s in &samples {
+        let v = (s * 32767.0).round() as i16;
+        file.write_all(&v.to_le_bytes())?;
+    }
+    patch_wav_sizes(&mut file, (samples.len() * 2) as u32)?;
+    Ok((segments, samples))
+}
+
 /// Capture the default loopback stream to a WAV file.
 ///
 /// Opens the default output device (WASAPI loopback via cpal — the same
@@ -432,6 +490,67 @@ mod tests {
         std::fs::write(&path, b"this is definitely not a wav file").unwrap();
         let err = read_wav_f32(&path).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn generate_sweep_wav_writes_expected_layout() {
+        let path =
+            std::env::temp_dir().join(format!("audiobridge_sweep_{}.wav", std::process::id()));
+        let freqs = [20.0, 1_000.0, 20_000.0];
+        let (segments, samples) =
+            generate_sweep_wav(&path, 48_000, &freqs, 0.4, 0.15, 0.5).unwrap();
+
+        // Segment layout: 0.4 s tone + 0.15 s silence at 48 kHz.
+        assert_eq!(segments.len(), 3);
+        assert_eq!(segments[0].frequency_hz, 20.0);
+        assert_eq!(segments[0].start_frame, 0);
+        assert_eq!(segments[0].tone_frames, 19_200);
+        assert_eq!(segments[1].frequency_hz, 1_000.0);
+        assert_eq!(segments[1].start_frame, 19_200 + 7_200);
+        assert_eq!(segments[1].tone_frames, 19_200);
+        assert_eq!(segments[2].frequency_hz, 20_000.0);
+        assert_eq!(segments[2].start_frame, 2 * (19_200 + 7_200));
+
+        // Samples: stereo interleaved, 3 segments of (tone + silence).
+        assert_eq!(samples.len(), 2 * 3 * (19_200 + 7_200));
+
+        // First tone RMS ≈ 0.5 / √2.
+        let tone = &samples[..19_200 * 2];
+        let rms = (tone.iter().map(|s| s * s).sum::<f32>() / tone.len() as f32).sqrt();
+        assert!((rms - 0.3536).abs() < 0.01, "tone RMS {rms}");
+
+        // Silence gap is near zero.
+        let gap = &samples[19_200 * 2..(19_200 + 7_200) * 2];
+        let gap_rms = (gap.iter().map(|s| s * s).sum::<f32>() / gap.len() as f32).sqrt();
+        assert!(gap_rms < 0.001, "gap RMS {gap_rms}");
+
+        // File round-trips through the reader: 48 kHz stereo, 16-bit PCM.
+        let (rate, channels, read) = read_wav_f32(&path).unwrap();
+        assert_eq!(rate, 48_000);
+        assert_eq!(channels, 2);
+        assert_eq!(read.len(), samples.len());
+        // Quantized values match the source within 1 LSB.
+        for (a, b) in read.iter().zip(&samples) {
+            assert!((a - b).abs() < 1.0 / 32767.0 + 1e-6);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn generate_sweep_wav_header_is_16bit_pcm() {
+        let path =
+            std::env::temp_dir().join(format!("audiobridge_sweep_hdr_{}.wav", std::process::id()));
+        generate_sweep_wav(&path, 48_000, &[440.0], 0.1, 0.05, 0.5).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        // format tag at offset 20 = 1 (PCM), bits per sample at offset 34 = 16.
+        assert_eq!(u16::from_le_bytes(bytes[20..22].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(bytes[34..36].try_into().unwrap()), 16);
+        // byte rate = 48000 * 2 * 2 = 192000.
+        assert_eq!(
+            u32::from_le_bytes(bytes[28..32].try_into().unwrap()),
+            192_000
+        );
         let _ = std::fs::remove_file(&path);
     }
 }

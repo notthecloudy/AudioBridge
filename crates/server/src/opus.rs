@@ -108,6 +108,9 @@ impl OpusEncoder {
         let mut enc = opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::Audio)?;
         enc.set_bitrate(opus::Bitrate::Bits(Mode::Stable.bitrate()))?;
         enc.set_complexity(Mode::Stable.complexity())?;
+        enc.set_signal(opus::Signal::Music)?;
+        enc.set_max_bandwidth(opus::Bandwidth::Fullband)?;
+        enc.set_force_channels(Some(opus::Channels::Stereo))?;
         enc.set_inband_fec(Mode::Stable.inband_fec())?;
         enc.set_packet_loss_perc(Mode::Stable.packet_loss_perc())?;
         enc.set_dtx(false)?;
@@ -128,6 +131,9 @@ impl OpusEncoder {
     pub fn set_mode(&mut self, mode: Mode) -> Result<()> {
         self.enc.set_bitrate(opus::Bitrate::Bits(mode.bitrate()))?;
         self.enc.set_complexity(mode.complexity())?;
+        self.enc.set_signal(opus::Signal::Music)?;
+        self.enc.set_max_bandwidth(opus::Bandwidth::Fullband)?;
+        self.enc.set_force_channels(Some(opus::Channels::Stereo))?;
         self.enc.set_inband_fec(mode.inband_fec())?;
         self.enc.set_packet_loss_perc(mode.packet_loss_perc())?;
         self.enc.set_dtx(false)?;

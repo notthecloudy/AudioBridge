@@ -49,8 +49,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use audiobridge_audio::CaptureStats;
-use audiobridge_audio::capture::compute_rms;
+use audiobridge_audio::{CaptureStats, CaptureTimestamp, CapturedAudioChunk};
+use audiobridge_audio::capture::{compute_peak, compute_rms};
 use axum::Router;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Json, Query, State};
@@ -142,13 +142,22 @@ pub struct AppState {
     /// (10 ms frames, 96 kbps), 2=ultra (5 ms frames, 64 kbps). Toggled by
     /// `POST /api/settings`; the encode task reacts.
     pub mode: Arc<AtomicU8>,
-    /// Rolling capture+encode latency in milliseconds: chunk arrival in the
-    /// encode task to the encoded frame(s) being handed to the sender. `None`
-    /// while no receiver is connected.
+    /// Rolling backend capture-to-callback latency in milliseconds, measured
+    /// from cpal timestamps when the host provides them.
     pub capture_ms: Arc<Mutex<Option<f64>>>,
+    /// Rolling capture callback to encoder-task receive latency in
+    /// milliseconds. This measures AudioBridge queueing/processing before
+    /// Opus encoding.
+    pub processing_ms: Arc<Mutex<Option<f64>>>,
+    /// Rolling Opus encode time in milliseconds.
+    pub encoding_ms: Arc<Mutex<Option<f64>>>,
     /// One-way network latency (RTT/2) in milliseconds, polled from the peer's
     /// ICE candidate-pair stats. `None` while no receiver is connected.
     pub network_ms: Arc<Mutex<Option<f64>>>,
+    /// Browser-reported jitter-buffer delay in milliseconds.
+    pub jitter_buffer_ms: Arc<Mutex<Option<f64>>>,
+    /// Browser-reported inbound RTP packet loss percentage.
+    pub packet_loss_percent: Arc<Mutex<Option<f64>>>,
     /// Sender half of the control channel to the active receiver socket. Set
     /// when a session is acquired (after token validation), cleared on
     /// teardown. `/api/volume` and `/api/disconnect` push messages through it.
@@ -201,7 +210,11 @@ impl AppState {
             connected_latency: Arc::new(Mutex::new(None)),
             mode: Arc::new(AtomicU8::new(0)),
             capture_ms: Arc::new(Mutex::new(None)),
+            processing_ms: Arc::new(Mutex::new(None)),
+            encoding_ms: Arc::new(Mutex::new(None)),
             network_ms: Arc::new(Mutex::new(None)),
+            jitter_buffer_ms: Arc::new(Mutex::new(None)),
+            packet_loss_percent: Arc::new(Mutex::new(None)),
             control_tx: Arc::new(Mutex::new(None)),
             launch_at_startup: Arc::new(AtomicBool::new(read_launch_at_startup())),
             heartbeat: Arc::new(Mutex::new(HeartbeatConfig::default())),
@@ -454,8 +467,13 @@ fn stats_json(state: &AppState) -> serde_json::Value {
     serde_json::json!({
         "frames": stats.frames,
         "rms": stats.recent_rms,
-        "peak": stats.peak_rms,
+        "peak": stats.peak_sample,
+        "recent_peak": stats.recent_peak,
+        "peak_rms": stats.peak_rms,
+        "capture_latency_ms": stats.capture_latency_ms,
         "dropouts": stats.dropouts,
+        "audio_dropouts": stats.dropouts,
+        "capture_queue_drops": state.dropped.load(Ordering::Relaxed),
         "dropped": state.dropped.load(Ordering::Relaxed),
     })
 }
@@ -467,17 +485,27 @@ fn connected_json(state: &AppState) -> Option<serde_json::Value> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let latency = *state
+    let latency_ms = *state
         .connected_latency
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    match (device, latency) {
-        (Some(device), Some(latency)) => Some(serde_json::json!({
+    let jitter_buffer_ms = *state
+        .jitter_buffer_ms
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let packet_loss_percent = *state
+        .packet_loss_percent
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    device.map(|device| {
+        serde_json::json!({
             "device": device,
-            "latency_ms": latency,
-        })),
-        _ => None,
-    }
+            "latency_ms": latency_ms,
+            "jitter_buffer_ms": jitter_buffer_ms,
+            "packet_loss_percent": packet_loss_percent,
+            "latency_breakdown": latency_breakdown_json(state),
+        })
+    })
 }
 
 /// The `settings` object (token-free) used by `/api/status` and
@@ -493,35 +521,35 @@ fn settings_json(state: &AppState) -> serde_json::Value {
     })
 }
 
-/// The `latency_breakdown` object for `/api/status`: capture, network, and
-/// receiver latency in milliseconds. All fields are `null` while no receiver
-/// is connected. `total_ms` is the receiver-reported latency; `receiver_ms` is
-/// derived as `total − capture − network`, clamped to ≥ 0.
+/// The `latency_breakdown` object for `/api/status`.
+///
+/// Only measured values are populated. `total_ms` and `output_ms` remain null
+/// until AudioBridge has a trustworthy end-to-end/output measurement.
 fn latency_breakdown_json(state: &AppState) -> serde_json::Value {
-    let Some(total_ms) = *state
-        .connected_latency
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-    else {
-        return serde_json::json!({
-            "capture_ms": null,
-            "network_ms": null,
-            "receiver_ms": null,
-            "total_ms": null,
-        });
-    };
     let capture_ms = *state.capture_ms.lock().unwrap_or_else(|e| e.into_inner());
+    let processing_ms = *state
+        .processing_ms
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let encoding_ms = *state
+        .encoding_ms
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let network_ms = *state.network_ms.lock().unwrap_or_else(|e| e.into_inner());
-    let total_ms = f64::from(total_ms);
-    let receiver_ms = match (capture_ms, network_ms) {
-        (Some(capture), Some(network)) => Some((total_ms - capture - network).max(0.0)),
-        _ => None,
-    };
+    let jitter_buffer_ms = *state
+        .jitter_buffer_ms
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     serde_json::json!({
         "capture_ms": capture_ms,
+        "processing_ms": processing_ms,
+        "encoding_ms": encoding_ms,
         "network_ms": network_ms,
-        "receiver_ms": receiver_ms,
-        "total_ms": total_ms,
+        "webrtc_receive_ms": null,
+        "jitter_buffer_ms": jitter_buffer_ms,
+        "audio_output_ms": null,
+        "receiver_ms": null,
+        "total_ms": null,
     })
 }
 
@@ -876,6 +904,29 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, token: Optio
                                             .unwrap_or_else(|e| e.into_inner()) = Some(ms as u32);
                                     }
                                 }
+                                Some("latency_report") => {
+                                    if let Some(ms) = value.get("network_ms").and_then(|m| m.as_f64()) {
+                                        if ms.is_finite() && ms >= 0.0 {
+                                            *state.network_ms.lock().unwrap_or_else(|e| e.into_inner()) = Some(ms);
+                                        }
+                                    }
+                                    if let Some(ms) = value.get("jitter_buffer_ms").and_then(|m| m.as_f64()) {
+                                        if ms.is_finite() && ms >= 0.0 {
+                                            *state
+                                                .jitter_buffer_ms
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner()) = Some(ms);
+                                        }
+                                    }
+                                    if let Some(pct) = value.get("packet_loss_percent").and_then(|m| m.as_f64()) {
+                                        if pct.is_finite() && pct >= 0.0 {
+                                            *state
+                                                .packet_loss_percent
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner()) = Some(pct);
+                                        }
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -983,6 +1034,22 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, token: Optio
         .unwrap_or_else(|e| e.into_inner()) = None;
     *state.network_ms.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *state.capture_ms.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *state
+        .processing_ms
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    *state
+        .encoding_ms
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    *state
+        .jitter_buffer_ms
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    *state
+        .packet_loss_percent
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
     tracing::debug!("websocket client disconnected");
 }
 
@@ -1142,7 +1209,7 @@ pub struct CaptureHandle {
 /// Start the capture thread and the Opus encode task, waiting until the
 /// capture stream is actually running (or has failed).
 pub async fn spawn_capture(state: Arc<AppState>) -> Result<CaptureHandle> {
-    let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Vec<f32>>(200);
+    let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<CapturedAudioChunk>(200);
     let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
     let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
     let (startup_tx, startup_rx) = tokio::sync::oneshot::channel::<Result<()>>();
@@ -1232,7 +1299,7 @@ pub async fn spawn_capture(state: Arc<AppState>) -> Result<CaptureHandle> {
 /// docs for why) and wire its callbacks into `state` and `chunk_tx`.
 fn build_capture_stream(
     state: &Arc<AppState>,
-    chunk_tx: tokio::sync::mpsc::Sender<Vec<f32>>,
+    chunk_tx: tokio::sync::mpsc::Sender<CapturedAudioChunk>,
 ) -> Result<cpal::Stream> {
     let host = cpal::default_host();
     let device = host
@@ -1278,20 +1345,41 @@ fn build_capture_stream(
     let stats_cb = Arc::clone(&state.stats);
     let dropped_cb = Arc::clone(&state.dropped);
     let chunk_tx_cb = chunk_tx.clone();
-    let data_cb = move |data: &[f32], _: &cpal::InputCallbackInfo| {
+    let capture_latency_cb = Arc::clone(&state.capture_ms);
+    let data_cb = move |data: &[f32], info: &cpal::InputCallbackInfo| {
         let mut s = stats_cb.lock().unwrap_or_else(|e| e.into_inner());
         let frames = (data.len() / channels) as u32;
         let rms = compute_rms(data);
+        let peak = compute_peak(data);
+        let timestamp = info.timestamp();
+        let capture_to_callback = timestamp
+            .callback
+            .checked_duration_since(timestamp.capture);
+        let capture_latency_ms = capture_to_callback.map(|d| d.as_secs_f64() * 1000.0);
         s.frames += u64::from(frames);
         s.last_frame_frames = frames;
         s.recent_rms = rms;
+        s.recent_peak = peak;
         if rms > s.peak_rms {
             s.peak_rms = rms;
         }
+        if peak > s.peak_sample {
+            s.peak_sample = peak;
+        }
+        s.capture_latency_ms = capture_latency_ms;
         drop(s);
+        if let Some(ms) = capture_latency_ms {
+            update_rolling_ms(&capture_latency_cb, ms);
+        }
         // Non-blocking hand-off to the encode task. On a full channel the
         // chunk is dropped and counted.
-        let chunk: Vec<f32> = data.to_vec();
+        let chunk = CapturedAudioChunk {
+            samples: data.to_vec(),
+            frames,
+            timestamp: CaptureTimestamp {
+                capture_to_callback,
+            },
+        };
         if chunk_tx_cb.try_send(chunk).is_err() {
             dropped_cb.fetch_add(1, Ordering::Relaxed);
         }
@@ -1319,7 +1407,10 @@ fn build_capture_stream(
 /// reconfigured and any partial frame is dropped. If the channel is empty for
 /// more than a second (WASAPI delivers nothing during silence), the
 /// partial-frame buffer is reset.
-async fn encode_task(mut rx: tokio::sync::mpsc::Receiver<Vec<f32>>, state: Arc<AppState>) {
+async fn encode_task(
+    mut rx: tokio::sync::mpsc::Receiver<CapturedAudioChunk>,
+    state: Arc<AppState>,
+) {
     let sample_rate = state.sample_rate.load(Ordering::Relaxed);
     if sample_rate != 48_000 {
         tracing::error!(
@@ -1361,11 +1452,16 @@ async fn encode_task(mut rx: tokio::sync::mpsc::Receiver<Vec<f32>>, state: Arc<A
                 match chunk {
                     Some(chunk) => {
                         let arrived = Instant::now();
-                        pending.extend_from_slice(&chunk);
+                        pending.extend_from_slice(&chunk.samples);
                         let mut handed_off = false;
                         for frame in drain_frames(&mut pending, frame_samples) {
+                            let encode_started = Instant::now();
                             match enc.encode(&frame, &mut out) {
                                 Ok(n) => {
+                                    update_rolling_ms(
+                                        &state.encoding_ms,
+                                        encode_started.elapsed().as_secs_f64() * 1000.0,
+                                    );
                                     let data = Bytes::copy_from_slice(&out[..n]);
                                     let active = state
                                         .active_track
@@ -1392,19 +1488,12 @@ async fn encode_task(mut rx: tokio::sync::mpsc::Receiver<Vec<f32>>, state: Arc<A
                                 Err(e) => tracing::debug!(error = %e, "opus encode failed"),
                             }
                         }
-                        // Rolling capture+encode latency: chunk arrival to the
-                        // encoded frame(s) being handed to the sender. Only
-                        // measured while a receiver is connected.
+                        // Rolling AudioBridge queue/processing latency:
+                        // callback hand-off to this encode task receiving and
+                        // handing one or more complete frames to WebRTC.
                         if handed_off {
                             let elapsed_ms = arrived.elapsed().as_secs_f64() * 1000.0;
-                            let mut capture = state
-                                .capture_ms
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            *capture = Some(match *capture {
-                                Some(prev) => prev * 0.5 + elapsed_ms * 0.5,
-                                None => elapsed_ms,
-                            });
+                            update_rolling_ms(&state.processing_ms, elapsed_ms);
                         }
                     }
                     None => break,
@@ -1451,6 +1540,17 @@ fn mode_from_settings(body: &serde_json::Value) -> Option<Mode> {
         })
 }
 
+fn update_rolling_ms(slot: &Arc<Mutex<Option<f64>>>, elapsed_ms: f64) {
+    if !elapsed_ms.is_finite() || elapsed_ms < 0.0 {
+        return;
+    }
+    let mut value = slot.lock().unwrap_or_else(|e| e.into_inner());
+    *value = Some(match *value {
+        Some(prev) => prev * 0.8 + elapsed_ms * 0.2,
+        None => elapsed_ms,
+    });
+}
+
 /// One-way network latency (RTT/2) in milliseconds from the peer's ICE
 /// candidate-pair stats. Prefers the nominated pair; falls back to the first
 /// pair with a measured round-trip time. `None` when no RTT has been measured
@@ -1488,17 +1588,22 @@ async fn stats_task(state: Arc<AppState>) {
             "type": "stats",
             "frames": stats.frames,
             "rms": stats.recent_rms,
-            "peak": stats.peak_rms,
+            "peak": stats.peak_sample,
+            "recent_peak": stats.recent_peak,
+            "peak_rms": stats.peak_rms,
+            "capture_latency_ms": stats.capture_latency_ms,
             "dropouts": stats.dropouts,
+            "audio_dropouts": stats.dropouts,
+            "capture_queue_drops": dropped,
             "dropped": dropped,
         });
         tracing::info!(
-            "{:.1}s | frames: {} | last cb: {} frames | rms: {:.3} | peak: {:.3} | dropouts: {} | dropped: {}",
+            "{:.1}s | frames: {} | last cb: {} frames | rms: {:.3} | peak: {:.3} | dropouts: {} | queue drops: {}",
             start.elapsed().as_secs_f32(),
             stats.frames,
             stats.last_frame_frames,
             stats.recent_rms,
-            stats.peak_rms,
+            stats.peak_sample,
             stats.dropouts,
             dropped,
         );
@@ -1535,10 +1640,10 @@ pub async fn run(state: Arc<AppState>, addr: SocketAddr) -> Result<()> {
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     println!(
-        "[INFO] final stats: frames: {} | rms: {:.3} | peak: {:.3} | dropouts: {} | dropped: {}",
+        "[INFO] final stats: frames: {} | rms: {:.3} | peak: {:.3} | dropouts: {} | queue drops: {}",
         stats.frames,
         stats.recent_rms,
-        stats.peak_rms,
+        stats.peak_sample,
         stats.dropouts,
         state.dropped.load(Ordering::Relaxed),
     );
@@ -1708,37 +1813,36 @@ mod tests {
         let state = AppState::with_token("testtoken01".to_string());
         let breakdown = latency_breakdown_json(&state);
         assert!(breakdown["capture_ms"].is_null());
+        assert!(breakdown["processing_ms"].is_null());
+        assert!(breakdown["encoding_ms"].is_null());
         assert!(breakdown["network_ms"].is_null());
+        assert!(breakdown["jitter_buffer_ms"].is_null());
+        assert!(breakdown["webrtc_receive_ms"].is_null());
+        assert!(breakdown["audio_output_ms"].is_null());
         assert!(breakdown["receiver_ms"].is_null());
         assert!(breakdown["total_ms"].is_null());
     }
 
     #[test]
-    fn latency_breakdown_derives_receiver_ms() {
+    fn latency_breakdown_reports_only_measured_stages() {
         let state = AppState::with_token("testtoken01".to_string());
-        *state.connected_latency.lock().unwrap() = Some(42);
         *state.capture_ms.lock().unwrap() = Some(5.0);
-        *state.network_ms.lock().unwrap() = Some(3.0);
+        *state.processing_ms.lock().unwrap() = Some(2.0);
+        *state.encoding_ms.lock().unwrap() = Some(3.0);
+        *state.network_ms.lock().unwrap() = Some(8.0);
+        *state.jitter_buffer_ms.lock().unwrap() = Some(6.0);
 
         let breakdown = latency_breakdown_json(&state);
         assert_eq!(breakdown["capture_ms"], 5.0);
-        assert_eq!(breakdown["network_ms"], 3.0);
-        assert_eq!(breakdown["receiver_ms"], 34.0);
-        assert_eq!(breakdown["total_ms"], 42.0);
-    }
-
-    #[test]
-    fn latency_breakdown_clamps_negative_receiver_ms() {
-        let state = AppState::with_token("testtoken01".to_string());
-        *state.connected_latency.lock().unwrap() = Some(10);
-        *state.capture_ms.lock().unwrap() = Some(20.0);
-        *state.network_ms.lock().unwrap() = Some(5.0);
-
-        let breakdown = latency_breakdown_json(&state);
-        assert_eq!(
-            breakdown["receiver_ms"], 0.0,
-            "receiver_ms must clamp to >= 0"
-        );
-        assert_eq!(breakdown["total_ms"], 10.0);
+        assert_eq!(breakdown["processing_ms"], 2.0);
+        assert_eq!(breakdown["encoding_ms"], 3.0);
+        assert_eq!(breakdown["network_ms"], 8.0);
+        assert_eq!(breakdown["jitter_buffer_ms"], 6.0);
+        // Stages AudioBridge cannot measure yet stay null rather than
+        // inventing a number.
+        assert!(breakdown["webrtc_receive_ms"].is_null());
+        assert!(breakdown["audio_output_ms"].is_null());
+        assert!(breakdown["receiver_ms"].is_null());
+        assert!(breakdown["total_ms"].is_null());
     }
 }

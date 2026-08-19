@@ -28,6 +28,7 @@
 use std::error::Error;
 use std::fmt;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -53,6 +54,47 @@ impl Default for CaptureConfig {
             buffer_ms: 10,
         }
     }
+}
+
+/// Actual stream format reported by the active platform backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureFormat {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub sample_format: String,
+    pub buffer_size: String,
+    pub device: String,
+}
+
+/// Platform timestamp for a captured chunk.
+///
+/// `capture_to_callback` is measured on the backend's stream clock when the
+/// backend exposes both instants. It is `None` when unavailable.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaptureTimestamp {
+    pub capture_to_callback: Option<Duration>,
+}
+
+/// A block of interleaved f32 samples emitted by an [`AudioCapture`] backend.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapturedAudioChunk {
+    pub samples: Vec<f32>,
+    pub frames: u32,
+    pub timestamp: CaptureTimestamp,
+}
+
+/// Platform-neutral capture interface.
+///
+/// Windows, macOS, and Linux implementations should live behind this trait so
+/// the rest of AudioBridge can consume timestamped f32 audio without knowing
+/// whether it came from WASAPI loopback, Core Audio, or PipeWire.
+pub trait AudioCapture {
+    fn start(&mut self) -> Result<(), CaptureError>;
+    fn stop(&mut self) -> Result<(), CaptureError>;
+    fn pause(&self) -> Result<(), CaptureError>;
+    fn resume(&self) -> Result<(), CaptureError>;
+    fn get_format(&self) -> CaptureFormat;
+    fn get_timestamp(&self) -> Option<CaptureTimestamp>;
 }
 
 /// Errors that can occur while starting or running a capture stream.
@@ -103,6 +145,12 @@ pub struct CaptureStats {
     pub peak_rms: f32,
     /// RMS level of the most recent callback.
     pub recent_rms: f32,
+    /// Highest absolute sample value observed in the most recent callback.
+    pub recent_peak: f32,
+    /// Highest absolute sample value observed so far.
+    pub peak_sample: f32,
+    /// Most recent backend capture-to-callback latency, if provided by cpal.
+    pub capture_latency_ms: Option<f64>,
     /// Number of stream errors / dropouts observed.
     pub dropouts: u64,
 }
@@ -116,6 +164,24 @@ pub fn compute_rms(samples: &[f32]) -> f32 {
     }
     let sum_sq: f32 = samples.iter().map(|s| s * s).sum();
     (sum_sq / samples.len() as f32).sqrt()
+}
+
+/// Compute the highest absolute sample value in a slice of interleaved audio.
+///
+/// Returns `0.0` for an empty slice.
+pub fn compute_peak(samples: &[f32]) -> f32 {
+    samples.iter().map(|s| s.abs()).fold(0.0, f32::max)
+}
+
+/// Convert a linear full-scale sample value to dBFS.
+///
+/// Silent input returns negative infinity; callers can format that as needed.
+pub fn linear_to_dbfs(value: f32) -> f32 {
+    if value <= 0.0 {
+        f32::NEG_INFINITY
+    } else {
+        20.0 * value.log10()
+    }
 }
 
 /// Detect a gap between two consecutive callbacks.
@@ -178,16 +244,26 @@ impl CaptureStream {
         let channels = stream_config.channels as usize;
 
         let stats_cb = Arc::clone(&stats);
-        let data_cb = move |data: &[f32], _: &cpal::InputCallbackInfo| {
+        let data_cb = move |data: &[f32], info: &cpal::InputCallbackInfo| {
             let mut s = stats_cb.lock().unwrap_or_else(|e| e.into_inner());
             let frames = (data.len() / channels) as u32;
             let rms = compute_rms(data);
+            let peak = compute_peak(data);
+            let timestamp = info.timestamp();
             s.frames += u64::from(frames);
             s.last_frame_frames = frames;
             s.recent_rms = rms;
+            s.recent_peak = peak;
             if rms > s.peak_rms {
                 s.peak_rms = rms;
             }
+            if peak > s.peak_sample {
+                s.peak_sample = peak;
+            }
+            s.capture_latency_ms = timestamp
+                .callback
+                .checked_duration_since(timestamp.capture)
+                .map(|d| d.as_secs_f64() * 1000.0);
         };
 
         let stats_err = Arc::clone(&stats);
@@ -241,9 +317,53 @@ impl CaptureStream {
         self.config
     }
 
+    /// Actual stream format reported by the active cpal backend.
+    pub fn format(&self) -> CaptureFormat {
+        CaptureFormat {
+            sample_rate: self.sample_rate(),
+            channels: self.channels(),
+            sample_format: "F32".to_string(),
+            buffer_size: format!("{:?}", self.buffer_size()),
+            device: self.device_description(),
+        }
+    }
+
     /// Pause the stream.
     pub fn pause(&self) -> Result<(), CaptureError> {
         self.stream.pause().map_err(CaptureError::Play)
+    }
+
+    /// Resume the stream after [`Self::pause`].
+    pub fn resume(&self) -> Result<(), CaptureError> {
+        self.stream.play().map_err(CaptureError::Play)
+    }
+}
+
+impl AudioCapture for CaptureStream {
+    fn start(&mut self) -> Result<(), CaptureError> {
+        self.resume()
+    }
+
+    fn stop(&mut self) -> Result<(), CaptureError> {
+        self.pause()
+    }
+
+    fn pause(&self) -> Result<(), CaptureError> {
+        CaptureStream::pause(self)
+    }
+
+    fn resume(&self) -> Result<(), CaptureError> {
+        CaptureStream::resume(self)
+    }
+
+    fn get_format(&self) -> CaptureFormat {
+        self.format()
+    }
+
+    fn get_timestamp(&self) -> Option<CaptureTimestamp> {
+        self.stats().capture_latency_ms.map(|ms| CaptureTimestamp {
+            capture_to_callback: Some(Duration::from_secs_f64(ms / 1000.0)),
+        })
     }
 }
 
@@ -267,6 +387,19 @@ mod tests {
         assert!((compute_rms(&[1.0, -1.0]) - 1.0).abs() < 1e-6);
         // RMS of [0.5, 0.5] = 0.5
         assert!((compute_rms(&[0.5, 0.5]) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn compute_peak_tracks_absolute_sample_value() {
+        assert!(compute_peak(&[]).abs() < f32::EPSILON);
+        assert!((compute_peak(&[0.1, -0.7, 0.25]) - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn linear_to_dbfs_reports_full_scale_relative_levels() {
+        assert_eq!(linear_to_dbfs(0.0), f32::NEG_INFINITY);
+        assert!((linear_to_dbfs(1.0) - 0.0).abs() < 1e-6);
+        assert!((linear_to_dbfs(0.5) - -6.0206).abs() < 1e-3);
     }
 
     #[test]
@@ -339,6 +472,9 @@ mod tests {
         assert_eq!(stats.last_frame_frames, 0);
         assert_eq!(stats.peak_rms, 0.0);
         assert_eq!(stats.recent_rms, 0.0);
+        assert_eq!(stats.recent_peak, 0.0);
+        assert_eq!(stats.peak_sample, 0.0);
+        assert_eq!(stats.capture_latency_ms, None);
         assert_eq!(stats.dropouts, 0);
     }
 

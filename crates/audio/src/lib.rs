@@ -6,5 +6,9 @@
 //! (`AUDCLNT_STREAMFLAGS_LOOPBACK`).
 
 pub mod capture;
+pub mod analysis;
 
-pub use capture::{CaptureConfig, CaptureError, CaptureStats, CaptureStream};
+pub use capture::{
+    AudioCapture, CaptureConfig, CaptureError, CaptureFormat, CaptureStats, CaptureStream,
+    CaptureTimestamp, CapturedAudioChunk,
+};

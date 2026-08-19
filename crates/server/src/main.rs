@@ -15,6 +15,9 @@
 //!                           file (32-bit IEEE float), then exit
 //!   `--capture-seconds <n>` with `--capture-wav`: capture for n seconds
 //!                           (default: until the stream errors)
+//!   `--analyze-wav <path>`  print audio metrics (RMS/peak dBFS, DC offset,
+//!                           clipping, per-channel levels, stereo correlation)
+//!                           for a captured WAV file, then exit
 //!
 //! On normal startup the server checks for the rule and adds it if missing
 //! (best-effort; one UAC prompt on first run).
@@ -62,6 +65,11 @@ fn main() -> ExitCode {
     // Test mode: capture the raw loopback stream to a WAV file, then exit.
     if let Some(path) = capture_wav_path(&args) {
         return run_capture_wav(&args, path);
+    }
+
+    // Test mode: analyze a captured WAV file, then exit.
+    if let Some(path) = analyze_wav_path(&args) {
+        return run_analyze_wav(&path);
     }
 
     let port = parse_port();
@@ -199,8 +207,72 @@ options:
   --install-firewall   add the inbound allow firewall rule (UAC prompt), then exit
   --remove-firewall    remove the firewall rule (UAC prompt), then exit
   --capture-wav PATH   capture the raw loopback stream to a WAV file, then exit
-  --capture-seconds N  with --capture-wav: capture for N seconds (default: until the stream errors)"
+  --capture-seconds N  with --capture-wav: capture for N seconds (default: until the stream errors)
+  --analyze-wav PATH   print audio metrics for a captured WAV file, then exit"
     );
+}
+
+/// Parse `--analyze-wav <path>`; returns the path when present.
+fn analyze_wav_path(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--analyze-wav" {
+            i += 1;
+            return match args.get(i) {
+                Some(p) => Some(p.clone()),
+                None => {
+                    eprintln!("error: missing value for --analyze-wav");
+                    print_usage();
+                    std::process::exit(2);
+                }
+            };
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Analyze a captured WAV file and print its audio metrics, then exit.
+fn run_analyze_wav(path: &str) -> ExitCode {
+    match audiobridge_audio::wav::read_wav_f32(std::path::Path::new(path)) {
+        Ok((sample_rate, channels, samples)) => {
+            let m = audiobridge_audio::analysis::measure_audio(&samples, sample_rate, channels);
+            println!("WAV analysis: {path}");
+            println!("  sample rate: {} Hz", m.sample_rate);
+            println!("  channels: {}", m.channels);
+            println!("  frames: {}", m.frames);
+            println!(
+                "  duration: {:.3} s",
+                m.frames as f64 / f64::from(m.sample_rate)
+            );
+            println!(
+                "  RMS: {:.2} dBFS",
+                audiobridge_audio::capture::linear_to_dbfs(m.rms)
+            );
+            println!(
+                "  peak: {:.2} dBFS",
+                audiobridge_audio::capture::linear_to_dbfs(m.peak)
+            );
+            println!("  DC offset: {:.6}", m.dc_offset);
+            println!("  clipped samples: {}", m.clipped_samples);
+            for (ch, (rms, peak)) in m.channel_rms.iter().zip(&m.channel_peak).enumerate() {
+                println!(
+                    "  channel {ch}: RMS {:.2} dBFS, peak {:.2} dBFS",
+                    audiobridge_audio::capture::linear_to_dbfs(*rms),
+                    audiobridge_audio::capture::linear_to_dbfs(*peak)
+                );
+            }
+            match m.stereo_correlation {
+                Some(c) => println!("  stereo correlation: {c:.4}"),
+                None => println!("  stereo correlation: n/a (mono)"),
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: failed to read {path}: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Parse `--capture-wav <path>`; returns the path when present.

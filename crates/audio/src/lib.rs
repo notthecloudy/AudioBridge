@@ -13,4 +13,4 @@ pub use capture::{
     AudioCapture, CaptureConfig, CaptureError, CaptureFormat, CaptureStats, CaptureStream,
     CaptureTimestamp, CapturedAudioChunk,
 };
-pub use wav::{capture_to_wav, patch_wav_sizes, write_wav_header};
+pub use wav::{capture_to_wav, patch_wav_sizes, read_wav_f32, write_wav_header};

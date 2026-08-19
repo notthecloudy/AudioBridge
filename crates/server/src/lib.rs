@@ -38,7 +38,7 @@
 
 mod embedded;
 pub mod firewall;
-mod opus;
+pub mod opus;
 
 use opus::Mode;
 

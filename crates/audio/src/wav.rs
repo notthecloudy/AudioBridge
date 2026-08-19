@@ -68,6 +68,89 @@ pub fn patch_wav_sizes(file: &mut (impl Write + Seek), data_len: u32) -> std::io
     Ok(())
 }
 
+/// Read a WAV file into interleaved f32 samples.
+///
+/// Supports the 32-bit IEEE float format (tag 3) this module writes, plus
+/// 16-bit PCM (tag 1). Returns `(sample_rate, channels, samples)`. Errors
+/// clearly on unsupported formats (e.g. 8-bit PCM, WAVEFORMATEXTENSIBLE).
+pub fn read_wav_f32(path: &Path) -> std::io::Result<(u32, u16, Vec<f32>)> {
+    let bytes = std::fs::read(path)?;
+    if bytes.len() < 44 {
+        return Err(invalid("file too small to be a WAV file"));
+    }
+    if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(invalid("not a RIFF/WAVE file"));
+    }
+
+    let mut offset = 12usize;
+    let mut format_tag = None;
+    let mut channels = None;
+    let mut sample_rate = None;
+    let mut bits_per_sample = None;
+    let mut data = None;
+
+    while offset + 8 <= bytes.len() {
+        let id = &bytes[offset..offset + 4];
+        let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        let body = offset + 8;
+        match id {
+            b"fmt " => {
+                if body + 16 > bytes.len() {
+                    return Err(invalid("truncated fmt chunk"));
+                }
+                format_tag = Some(u16::from_le_bytes(
+                    bytes[body..body + 2].try_into().unwrap(),
+                ));
+                channels = Some(u16::from_le_bytes(
+                    bytes[body + 2..body + 4].try_into().unwrap(),
+                ));
+                sample_rate = Some(u32::from_le_bytes(
+                    bytes[body + 4..body + 8].try_into().unwrap(),
+                ));
+                bits_per_sample = Some(u16::from_le_bytes(
+                    bytes[body + 14..body + 16].try_into().unwrap(),
+                ));
+            }
+            b"data" => {
+                let end = (body + size).min(bytes.len());
+                data = Some(&bytes[body..end]);
+            }
+            _ => {}
+        }
+        // Chunks are word-aligned (padded to an even length).
+        offset = body + size + (size & 1);
+    }
+
+    let format_tag = format_tag.ok_or_else(|| invalid("missing fmt chunk"))?;
+    let channels = channels.ok_or_else(|| invalid("missing fmt chunk"))?;
+    let sample_rate = sample_rate.ok_or_else(|| invalid("missing fmt chunk"))?;
+    let bits_per_sample = bits_per_sample.ok_or_else(|| invalid("missing fmt chunk"))?;
+    let data = data.ok_or_else(|| invalid("missing data chunk"))?;
+
+    let samples = match (format_tag, bits_per_sample) {
+        (3, 32) => data
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect(),
+        (1, 16) => data
+            .chunks_exact(2)
+            .map(|c| f32::from(i16::from_le_bytes(c.try_into().unwrap())) / 32768.0)
+            .collect(),
+        (tag, bits) => {
+            return Err(invalid(&format!(
+                "unsupported WAV format: tag {tag}, {bits} bits per sample \
+                 (supported: 32-bit IEEE float, 16-bit PCM)"
+            )));
+        }
+    };
+
+    Ok((sample_rate, channels, samples))
+}
+
+fn invalid(msg: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
+}
+
 /// Capture the default loopback stream to a WAV file.
 ///
 /// Opens the default output device (WASAPI loopback via cpal — the same
@@ -300,5 +383,55 @@ mod tests {
             samples.push(f32::from_le_bytes(chunk.try_into().unwrap()));
         }
         assert_eq!(samples, data);
+    }
+
+    #[test]
+    fn read_wav_f32_round_trips_written_file() {
+        let path = std::env::temp_dir().join(format!(
+            "audiobridge_wav_roundtrip_{}.wav",
+            std::process::id()
+        ));
+        let samples: Vec<f32> = vec![0.5, -0.5, 0.25, -0.25, 1.0, -1.0];
+        {
+            let mut file = File::create(&path).unwrap();
+            write_wav_header(&mut file, 48_000, 2, 32).unwrap();
+            file.write_all(&f32_to_le_bytes(&samples)).unwrap();
+            patch_wav_sizes(&mut file, (samples.len() * 4) as u32).unwrap();
+        }
+        let (rate, channels, read) = read_wav_f32(&path).unwrap();
+        assert_eq!(rate, 48_000);
+        assert_eq!(channels, 2);
+        assert_eq!(read, samples);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_wav_f32_rejects_unsupported_format() {
+        let path =
+            std::env::temp_dir().join(format!("audiobridge_wav_badfmt_{}.wav", std::process::id()));
+        {
+            // 8-bit PCM (tag 1, 8 bits) is not supported by the reader.
+            let mut file = File::create(&path).unwrap();
+            write_wav_header(&mut file, 48_000, 2, 8).unwrap();
+            file.write_all(&[0u8; 16]).unwrap();
+            patch_wav_sizes(&mut file, 16).unwrap();
+        }
+        let err = read_wav_f32(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("unsupported WAV format"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_wav_f32_rejects_non_wav() {
+        let path =
+            std::env::temp_dir().join(format!("audiobridge_wav_notwav_{}.wav", std::process::id()));
+        std::fs::write(&path, b"this is definitely not a wav file").unwrap();
+        let err = read_wav_f32(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let _ = std::fs::remove_file(&path);
     }
 }

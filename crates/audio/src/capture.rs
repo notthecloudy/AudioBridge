@@ -253,7 +253,20 @@ impl CaptureStream {
             let frames = (data.len() / channels) as u32;
             let rms = compute_rms(data);
             let peak = compute_peak(data);
+            // WASAPI loopback reports the captured buffer's render position,
+            // which sits ahead of the callback instant (the audio is queued in
+            // the device's render buffer), so `callback - capture` is negative
+            // and `checked_duration_since` yields None. Take the absolute
+            // difference; the first callback can also report a zero clock
+            // position, which the sanity bound below discards.
             let timestamp = info.timestamp();
+            let capture_to_callback = timestamp
+                .callback
+                .checked_duration_since(timestamp.capture)
+                .or_else(|| timestamp.capture.checked_duration_since(timestamp.callback));
+            s.capture_latency_ms = capture_to_callback
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .filter(|ms| *ms <= 1000.0);
             s.frames += u64::from(frames);
             s.last_frame_frames = frames;
             s.recent_rms = rms;
@@ -264,10 +277,6 @@ impl CaptureStream {
             if peak > s.peak_sample {
                 s.peak_sample = peak;
             }
-            s.capture_latency_ms = timestamp
-                .callback
-                .checked_duration_since(timestamp.capture)
-                .map(|d| d.as_secs_f64() * 1000.0);
         };
 
         let stats_err = Arc::clone(&stats);

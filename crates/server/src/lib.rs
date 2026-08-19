@@ -1291,6 +1291,11 @@ pub async fn spawn_capture(state: Arc<AppState>) -> Result<CaptureHandle> {
 
 /// Build the WASAPI loopback capture stream directly with cpal (see module
 /// docs for why) and wire its callbacks into `state` and `chunk_tx`.
+///
+/// A smaller-than-default WASAPI input buffer (5 ms at 48 kHz) is requested
+/// first to reduce capture latency; if the device rejects it the stream is
+/// rebuilt with the device's default buffer size. `state.chunk_frames` always
+/// reflects the buffer size actually in use.
 fn build_capture_stream(
     state: &Arc<AppState>,
     chunk_tx: tokio::sync::mpsc::Sender<CapturedAudioChunk>,
@@ -1309,45 +1314,84 @@ fn build_capture_stream(
         .default_output_config()
         .context("failed to get default output config")?;
     let sample_format = supported.sample_format();
-    let stream_config: cpal::StreamConfig = supported.into();
-    let channels = stream_config.channels as usize;
+    let default_config: cpal::StreamConfig = supported.into();
+    let channels = default_config.channels as usize;
 
     // The device period (frames per callback) is the chunk size. Fall back to
     // 10 ms worth of frames if the device does not report a range.
-    let chunk_frames = match supported.buffer_size() {
+    let default_chunk_frames = match supported.buffer_size() {
         cpal::SupportedBufferSize::Range { min, .. } => *min,
-        cpal::SupportedBufferSize::Unknown => stream_config.sample_rate * 10 / 1000,
+        cpal::SupportedBufferSize::Unknown => default_config.sample_rate * 10 / 1000,
     };
+
+    // Try a 5 ms input buffer first (240 frames at 48 kHz). WASAPI shared-mode
+    // capture latency is dominated by the buffer size, so a smaller buffer
+    // directly reduces the capture stage. Devices that only support their
+    // default period reject the request; fall back to the default config.
+    let mut stream_config = default_config;
+    stream_config.buffer_size = cpal::BufferSize::Fixed(240);
+    let (stream, chunk_frames, buffer_size_used) =
+        match build_input_stream(&device, stream_config, state, &chunk_tx, channels) {
+            Ok(s) => (s, 240, "fixed(240)"),
+            Err(_) => {
+                tracing::warn!(
+                    device = %device_description,
+                    "device rejected 5 ms capture buffer; falling back to device default"
+                );
+                let stream =
+                    build_input_stream(&device, default_config, state, &chunk_tx, channels)
+                        .context("failed to build loopback capture stream")?;
+                (stream, default_chunk_frames, "default")
+            }
+        };
 
     state
         .sample_rate
-        .store(stream_config.sample_rate, Ordering::Relaxed);
+        .store(default_config.sample_rate, Ordering::Relaxed);
     state
         .channels
-        .store(stream_config.channels as u32, Ordering::Relaxed);
+        .store(default_config.channels as u32, Ordering::Relaxed);
     state.chunk_frames.store(chunk_frames, Ordering::Relaxed);
 
     tracing::info!(
         device = %device_description,
-        sample_rate = stream_config.sample_rate,
-        channels = stream_config.channels,
+        sample_rate = default_config.sample_rate,
+        channels = default_config.channels,
         sample_format = ?sample_format,
         chunk_frames = chunk_frames,
+        buffer_size = buffer_size_used,
         "starting loopback capture"
     );
 
+    stream.play().context("failed to start capture stream")?;
+    Ok(stream)
+}
+
+/// Build a loopback capture stream with the given config, wiring the data and
+/// error callbacks into `state` and `chunk_tx`.
+fn build_input_stream(
+    device: &cpal::Device,
+    stream_config: cpal::StreamConfig,
+    state: &Arc<AppState>,
+    chunk_tx: &tokio::sync::mpsc::Sender<CapturedAudioChunk>,
+    channels: usize,
+) -> Result<cpal::Stream, cpal::Error> {
     let stats_cb = Arc::clone(&state.stats);
     let dropped_cb = Arc::clone(&state.dropped);
     let chunk_tx_cb = chunk_tx.clone();
     let capture_latency_cb = Arc::clone(&state.capture_ms);
+    let chunk_frames_cb = Arc::clone(state);
     let data_cb = move |data: &[f32], info: &cpal::InputCallbackInfo| {
         let mut s = stats_cb.lock().unwrap_or_else(|e| e.into_inner());
         let frames = (data.len() / channels) as u32;
+        // The WASAPI callback period is the device period regardless of the
+        // requested buffer size, so record the actual chunk size here.
+        chunk_frames_cb
+            .chunk_frames
+            .store(frames, Ordering::Relaxed);
         let rms = compute_rms(data);
         let peak = compute_peak(data);
-        let timestamp = info.timestamp();
-        let capture_to_callback = timestamp.callback.checked_duration_since(timestamp.capture);
-        let capture_latency_ms = capture_to_callback.map(|d| d.as_secs_f64() * 1000.0);
+        let capture_latency_ms = capture_delta_ms(info.timestamp());
         s.frames += u64::from(frames);
         s.last_frame_frames = frames;
         s.recent_rms = rms;
@@ -1369,7 +1413,8 @@ fn build_capture_stream(
             samples: data.to_vec(),
             frames,
             timestamp: CaptureTimestamp {
-                capture_to_callback,
+                capture_to_callback: capture_latency_ms
+                    .map(|ms| Duration::from_secs_f64(ms / 1000.0)),
             },
         };
         if chunk_tx_cb.try_send(chunk).is_err() {
@@ -1384,11 +1429,7 @@ fn build_capture_stream(
         s.dropouts += 1;
     };
 
-    let stream = device
-        .build_input_stream::<f32, _, _>(stream_config, data_cb, err_cb, None)
-        .context("failed to build loopback capture stream")?;
-    stream.play().context("failed to start capture stream")?;
-    Ok(stream)
+    device.build_input_stream::<f32, _, _>(stream_config, data_cb, err_cb, None)
 }
 
 /// Drain the chunk channel and encode Opus frames into the active track. In
@@ -1541,6 +1582,23 @@ fn update_rolling_ms(slot: &Arc<Mutex<Option<f64>>>, elapsed_ms: f64) {
         Some(prev) => prev * 0.8 + elapsed_ms * 0.2,
         None => elapsed_ms,
     });
+}
+
+/// Capture-stage latency in milliseconds from the stream timestamps.
+///
+/// WASAPI loopback reports the captured buffer's render position, which sits
+/// ahead of the callback instant (the audio is queued in the device's render
+/// buffer), so `callback - capture` is negative and the plain subtraction
+/// yields nothing. The absolute difference is taken instead; the first
+/// callback can also report a zero clock position, which the sanity bound
+/// discards.
+fn capture_delta_ms(timestamp: cpal::InputStreamTimestamp) -> Option<f64> {
+    let delta = timestamp
+        .callback
+        .checked_duration_since(timestamp.capture)
+        .or_else(|| timestamp.capture.checked_duration_since(timestamp.callback))?;
+    let ms = delta.as_secs_f64() * 1000.0;
+    (ms <= 1000.0).then_some(ms)
 }
 
 /// One-way network latency (RTT/2) in milliseconds from the peer's ICE
@@ -1836,5 +1894,42 @@ mod tests {
         assert!(breakdown["audio_output_ms"].is_null());
         assert!(breakdown["receiver_ms"].is_null());
         assert!(breakdown["total_ms"].is_null());
+    }
+
+    #[test]
+    fn capture_delta_ms_takes_absolute_difference() {
+        // Normal capture: callback after capture.
+        let normal = cpal::InputStreamTimestamp {
+            capture: cpal::StreamInstant::new(100, 0),
+            callback: cpal::StreamInstant::new(100, 10_000_000),
+        };
+        assert!((capture_delta_ms(normal).unwrap() - 10.0).abs() < 1e-6);
+
+        // WASAPI loopback inverts the timestamps (captured buffer's render
+        // position is ahead of the callback instant); the absolute difference
+        // must still be reported.
+        let inverted = cpal::InputStreamTimestamp {
+            capture: cpal::StreamInstant::new(100, 20_000_000),
+            callback: cpal::StreamInstant::new(100, 10_000_000),
+        };
+        assert!((capture_delta_ms(inverted).unwrap() - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn capture_delta_ms_rejects_garbage_timestamps() {
+        // The first callback can report a zero clock position; the ~9125 s
+        // delta must be discarded rather than poisoning the rolling average.
+        let zero_clock = cpal::InputStreamTimestamp {
+            capture: cpal::StreamInstant::new(9125, 0),
+            callback: cpal::StreamInstant::ZERO,
+        };
+        assert!(capture_delta_ms(zero_clock).is_none());
+
+        // A real (albeit pathological) > 1 s capture gap is out of range too.
+        let huge = cpal::InputStreamTimestamp {
+            capture: cpal::StreamInstant::new(100, 0),
+            callback: cpal::StreamInstant::new(103, 0),
+        };
+        assert!(capture_delta_ms(huge).is_none());
     }
 }

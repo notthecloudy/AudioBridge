@@ -40,9 +40,11 @@ final class BridgePairingTests: XCTestCase {
 
     func testRejectsMissingKeys() {
         for key in ["v", "host", "audio", "control", "tls", "token"] {
-            var components = valid.split(separator: "&").map(String.init)
-            components.removeAll { $0.hasPrefix("\(key)=") }
-            let uri = components.joined(separator: "&")
+            guard let questionMark = valid.firstIndex(of: "?") else { continue }
+            var params = valid[valid.index(after: questionMark)...]
+                .split(separator: "&").map(String.init)
+            params.removeAll { $0.hasPrefix("\(key)=") }
+            let uri = String(valid[..<questionMark]) + "?" + params.joined(separator: "&")
             assertError(try BridgePairing.parse(uri: uri), .missing(key))
         }
     }

@@ -163,6 +163,9 @@ struct BridgePairing: Equatable {
         }
 
         if allowIPv6, candidate.contains(":") {
+            // Reject scope/zone identifiers (e.g. fe80::1%en0); inet_pton is
+            // not a reliable validator for them and they are not useful here.
+            guard !candidate.contains("%") else { throw BridgePairingError.badHost }
             var address = in6_addr()
             let result = candidate.withCString { pointer in
                 inet_pton(AF_INET6, pointer, &address)

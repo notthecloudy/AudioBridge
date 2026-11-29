@@ -284,8 +284,9 @@ final class ABPJitterBuffer {
     private func decode(slot: Slot, decoder: OpaquePointer) {
         let decoded: Int32 = slot.payload.withUnsafeBufferPointer { packet in
             pcm.withUnsafeMutableBufferPointer { output in
-                opus_decode_float(decoder, packet.baseAddress, Int32(packet.count),
-                                  output.baseAddress, Int32(frameSamples), 0)
+                guard let out = output.baseAddress else { return -1 }
+                return opus_decode_float(decoder, packet.baseAddress, Int32(packet.count),
+                                         out, Int32(frameSamples), 0)
             }
         }
         if decoded > 0 {
@@ -298,8 +299,9 @@ final class ABPJitterBuffer {
     private func decodeFEC(next: Slot, decoder: OpaquePointer) {
         let decoded: Int32 = next.payload.withUnsafeBufferPointer { packet in
             pcm.withUnsafeMutableBufferPointer { output in
-                opus_decode_float(decoder, packet.baseAddress, Int32(packet.count),
-                                  output.baseAddress, Int32(frameSamples), 1)
+                guard let out = output.baseAddress else { return -1 }
+                return opus_decode_float(decoder, packet.baseAddress, Int32(packet.count),
+                                         out, Int32(frameSamples), 1)
             }
         }
         if decoded > 0 {
@@ -311,8 +313,9 @@ final class ABPJitterBuffer {
 
     private func decodePLC(decoder: OpaquePointer) {
         let decoded: Int32 = pcm.withUnsafeMutableBufferPointer { output in
-            opus_decode_float(decoder, nil, 0, output.baseAddress,
-                              Int32(frameSamples), 0)
+            guard let out = output.baseAddress else { return -1 }
+            return opus_decode_float(decoder, nil, 0, out,
+                                     Int32(frameSamples), 0)
         }
         if decoded > 0 {
             emit(frames: Int(decoded), slot: nil)

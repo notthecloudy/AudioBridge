@@ -1,0 +1,6 @@
+# Vendored libopus build output (produced by ios/scripts/build-opus.sh).
+# Headers under include/ are generated there too; module.modulemap is checked in.
+/build/
+/device/
+/simulator/
+/include/*.h

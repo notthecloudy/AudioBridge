@@ -1,19 +1,45 @@
-use audiobridge_core::{DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE};
-#[cfg(not(target_os = "linux"))]
+use audiobridge_core::DEFAULT_CHANNELS;
+#[cfg(not(target_os = "windows"))]
+use audiobridge_core::DEFAULT_SAMPLE_RATE;
+#[cfg(target_os = "macos")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::Serialize;
+#[cfg(target_os = "windows")]
+use std::thread;
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
 };
 #[cfg(target_os = "linux")]
 use std::{io::Cursor, sync::mpsc, thread};
 use tokio::sync::Notify;
 
+#[cfg(target_os = "windows")]
+#[path = "capture_windows.rs"]
+mod capture_windows;
+
+// The pure conversion math is shared with the Windows backend but is also
+// compiled under `cfg(test)` on every host, so it can be tested without WASAPI.
+#[cfg(any(target_os = "windows", test))]
+#[path = "capture_convert.rs"]
+mod capture_convert;
+
+// The Windows converter must target the same stereo contract as the pipeline.
+#[cfg(any(target_os = "windows", test))]
+const _: () = assert!(capture_convert::TARGET_CHANNELS == DEFAULT_CHANNELS as usize);
+
 /// 150 ms of audio at 48 kHz, counted in per-channel frames. Bounding the
 /// queue keeps a stalled consumer from accumulating a second of backlog; the
 /// producer drops the oldest chunks when the budget is exceeded.
 const MAX_QUEUED_FRAMES: usize = 7_200;
+/// Sample buffers kept for reuse. The capture thread takes one per chunk and
+/// the pipeline returns it after copying the samples out, so steady-state
+/// capture performs no heap allocation.
+const SPARE_BUFFERS: usize = 8;
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct CaptureStats {
@@ -55,12 +81,12 @@ pub struct CapturedChunk {
 pub enum CaptureError {
     #[cfg(not(target_os = "linux"))]
     NoDevice,
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     Config(String),
     Stream(String),
     #[cfg(target_os = "macos")]
     PlatformUnavailable,
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     UnsupportedFormat,
 }
 
@@ -69,7 +95,7 @@ impl std::fmt::Display for CaptureError {
         match self {
             #[cfg(not(target_os = "linux"))]
             Self::NoDevice => write!(f, "no system audio output device is available"),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "macos")]
             Self::Config(e) => write!(f, "could not read audio device format: {e}"),
             Self::Stream(e) => write!(f, "could not start audio capture: {e}"),
             #[cfg(target_os = "macos")]
@@ -77,7 +103,7 @@ impl std::fmt::Display for CaptureError {
                 f,
                 "macOS Core Audio Tap capture requires the native macOS 14.4+ adapter and audio capture permission"
             ),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "macos")]
             Self::UnsupportedFormat => write!(f, "the audio device format is not supported"),
         }
     }
@@ -89,13 +115,31 @@ struct Queue {
     chunks: VecDeque<CapturedChunk>,
     frames: usize,
     dropped: u64,
+    /// Buffers returned by the consumer for reuse by the capture thread.
+    spare: Vec<Vec<f32>>,
+}
+
+impl Queue {
+    fn take_spare(&mut self) -> Vec<f32> {
+        self.spare.pop().unwrap_or_default()
+    }
+
+    fn recycle(&mut self, mut samples: Vec<f32>) {
+        if self.spare.len() >= SPARE_BUFFERS {
+            return;
+        }
+        samples.clear();
+        self.spare.push(samples);
+    }
 }
 
 /// Capture backend boundary. The callback only performs a bounded copy and
 /// never waits on async work; encoding and networking happen elsewhere.
 enum CaptureBackend {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     Cpal { _stream: cpal::Stream },
+    #[cfg(target_os = "windows")]
+    Windows { _thread: thread::JoinHandle<()> },
     #[cfg(target_os = "linux")]
     PipeWire { _thread: thread::JoinHandle<()> },
 }
@@ -107,6 +151,27 @@ pub struct CaptureEngine {
     data_ready: Arc<Notify>,
     sample_rate: u32,
     channels: u16,
+    /// Monotonic microseconds at the same instant the backend created its
+    /// `started` Instant. The ABP server uses it for `stream_epoch_server_us`.
+    origin_us: Arc<AtomicU64>,
+    /// Incremented on every backend (re)start; ABP sessions from an older
+    /// generation are torn down.
+    generation: Arc<AtomicU64>,
+}
+
+/// Process-wide monotonic clock in microseconds (§5.1). The capture origin and
+/// every ABP handshake timestamp share this clock, so `stream_epoch_server_us`
+/// and the offset samples are directly comparable.
+static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+pub(crate) fn mono_now_us() -> u64 {
+    MONO_EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+/// Stamp a new backend start: refresh the origin and bump the generation.
+fn mark_backend_start(origin: &AtomicU64, generation: &AtomicU64) {
+    origin.store(mono_now_us(), Ordering::Relaxed);
+    generation.fetch_add(1, Ordering::Relaxed);
 }
 
 impl CaptureEngine {
@@ -118,9 +183,12 @@ impl CaptureEngine {
             chunks: VecDeque::new(),
             frames: 0,
             dropped: 0,
+            spare: Vec::new(),
         }));
         let stats = Arc::new(Mutex::new(CaptureStats::default()));
         let data_ready = Arc::new(Notify::new());
+        let origin_us = Arc::new(AtomicU64::new(mono_now_us()));
+        let generation = Arc::new(AtomicU64::new(0));
         #[cfg(target_os = "macos")]
         return Err(CaptureError::PlatformUnavailable);
         #[cfg(target_os = "linux")]
@@ -129,17 +197,31 @@ impl CaptureEngine {
                 Arc::clone(&queue),
                 Arc::clone(&stats),
                 Arc::clone(&data_ready),
+                Arc::clone(&origin_us),
+                Arc::clone(&generation),
                 source_node,
             )?,
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        let backend = capture_windows::start(
+            Arc::clone(&queue),
+            Arc::clone(&stats),
+            Arc::clone(&data_ready),
+            Arc::clone(&origin_us),
+            Arc::clone(&generation),
+        )?;
+        #[cfg(target_os = "macos")]
         let (backend, sample_rate, channels) = start_cpal(
             Arc::clone(&queue),
             Arc::clone(&stats),
             Arc::clone(&data_ready),
+            Arc::clone(&origin_us),
+            Arc::clone(&generation),
         )?;
         #[cfg(target_os = "linux")]
         let (sample_rate, channels) = (DEFAULT_SAMPLE_RATE, DEFAULT_CHANNELS);
+        #[cfg(target_os = "windows")]
+        let (sample_rate, channels) = (capture_convert::TARGET_SAMPLE_RATE, DEFAULT_CHANNELS);
         Ok(Self {
             _backend: backend,
             queue,
@@ -147,7 +229,17 @@ impl CaptureEngine {
             data_ready,
             sample_rate,
             channels,
+            origin_us,
+            generation,
         })
+    }
+    /// Monotonic process-clock microseconds at the current backend's start.
+    pub fn origin_us(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.origin_us)
+    }
+    /// Capture backend generation; changes on every restart.
+    pub fn generation(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.generation)
     }
     pub async fn wait_for_data(&self) {
         self.data_ready.notified().await;
@@ -181,13 +273,22 @@ impl CaptureEngine {
         queue.frames = 0;
         chunks
     }
+    /// Return a drained chunk's sample buffer so the capture thread can reuse
+    /// it instead of allocating per packet.
+    pub fn recycle_samples(&self, samples: Vec<f32>) {
+        if let Ok(mut queue) = self.queue.try_lock() {
+            queue.recycle(samples);
+        }
+    }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn start_cpal(
     queue: Arc<Mutex<Queue>>,
     stats: Arc<Mutex<CaptureStats>>,
     data_ready: Arc<Notify>,
+    origin_us: Arc<AtomicU64>,
+    generation: Arc<AtomicU64>,
 ) -> Result<(CaptureBackend, u32, u16), CaptureError> {
     let host = cpal::default_host();
     let device = host.default_output_device().ok_or(CaptureError::NoDevice)?;
@@ -205,6 +306,7 @@ fn start_cpal(
     let s = Arc::clone(&stats);
     let ready = Arc::clone(&data_ready);
     let err_stats = Arc::clone(&stats);
+    mark_backend_start(&origin_us, &generation);
     let started = std::time::Instant::now();
     let on_data = move |data: &[f32], _: &cpal::InputCallbackInfo| {
         record_chunk(&q, &s, &ready, data, started);
@@ -230,6 +332,7 @@ fn start_cpal(
     ))
 }
 
+#[cfg(not(target_os = "windows"))]
 fn record_chunk(
     queue: &Arc<Mutex<Queue>>,
     stats: &Arc<Mutex<CaptureStats>>,
@@ -237,9 +340,22 @@ fn record_chunk(
     data: &[f32],
     started: std::time::Instant,
 ) {
+    let timestamp_us = started.elapsed().as_micros() as u64;
+    record_chunk_at(queue, stats, data_ready, data, timestamp_us);
+}
+
+/// Record a chunk stamped with a caller-provided capture-clock timestamp. The
+/// Windows backend derives it from the WASAPI device frame index instead of
+/// the read time, so packets drained in a burst keep their true spacing.
+fn record_chunk_at(
+    queue: &Arc<Mutex<Queue>>,
+    stats: &Arc<Mutex<CaptureStats>>,
+    data_ready: &Arc<Notify>,
+    data: &[f32],
+    timestamp_us: u64,
+) {
     let channels = DEFAULT_CHANNELS as usize;
     let frames = data.len() / channels;
-    let timestamp_us = started.elapsed().as_micros() as u64;
     if let Ok(mut stats) = stats.try_lock() {
         stats.frames += frames as u64;
         stats.callbacks += 1;
@@ -260,11 +376,14 @@ fn record_chunk(
         };
         queue.frames -= old.frames;
         queue.dropped += old.frames as u64;
+        queue.recycle(old.samples);
     }
+    let mut samples = queue.take_spare();
+    // Drop any trailing partial frame so stereo interleave cannot shift.
+    samples.extend_from_slice(&data[..frames * channels]);
     queue.frames += frames;
     queue.chunks.push_back(CapturedChunk {
-        // Drop any trailing partial frame so stereo interleave cannot shift.
-        samples: data[..frames * channels].to_vec(),
+        samples,
         frames,
         timestamp_us,
     });
@@ -277,11 +396,14 @@ fn start_pipewire(
     queue: Arc<Mutex<Queue>>,
     stats: Arc<Mutex<CaptureStats>>,
     data_ready: Arc<Notify>,
+    origin_us: Arc<AtomicU64>,
+    generation: Arc<AtomicU64>,
     source_node: Option<u32>,
 ) -> Result<thread::JoinHandle<()>, CaptureError> {
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let thread = thread::spawn(move || {
         let result = (|| -> Result<(), String> {
+            mark_backend_start(&origin_us, &generation);
             let started = std::time::Instant::now();
             pipewire::init();
             let mainloop = pipewire::main_loop::MainLoopRc::new(None).map_err(|e| e.to_string())?;
@@ -426,7 +548,7 @@ struct PipeWireUserData {
     valid_format: bool,
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn validate_realtime_format(sample_rate: u32, channels: u16) -> Result<(), CaptureError> {
     if sample_rate != DEFAULT_SAMPLE_RATE || channels != DEFAULT_CHANNELS {
         return Err(CaptureError::Config(format!(
@@ -445,6 +567,7 @@ mod tests {
             chunks: VecDeque::new(),
             frames: 0,
             dropped: 0,
+            spare: Vec::new(),
         };
         q.chunks.push_back(CapturedChunk {
             samples: vec![0.0; MAX_QUEUED_FRAMES],
@@ -468,7 +591,7 @@ mod tests {
     fn queue_budget_is_150_ms_at_48_khz() {
         assert_eq!(MAX_QUEUED_FRAMES, 7_200);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn realtime_format_rejects_resampling() {
         assert!(validate_realtime_format(44_100, 2).is_err());

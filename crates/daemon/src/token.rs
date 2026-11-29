@@ -12,6 +12,13 @@ pub struct TokenSource {
     pub persistent: bool,
 }
 
+/// Decode a 64-hex token. The wire protocol HMACs the decoded bytes, never the
+/// hex string (§3.1).
+pub fn bytes(token: &str) -> Result<[u8; 32]> {
+    audiobridge_abp::crypto::token_bytes(token)
+        .map_err(|error| anyhow::anyhow!("invalid token: {error}"))
+}
+
 enum Outcome {
     /// The daemon should use this token.
     Use(String),
@@ -162,7 +169,7 @@ fn valid(token: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Outcome, resolve, resolve_args, uses_persistent_token, valid, write_token};
+    use super::{Outcome, bytes, resolve, resolve_args, uses_persistent_token, valid, write_token};
     use std::{
         fs,
         path::{Path, PathBuf},
@@ -181,6 +188,17 @@ mod tests {
             "--token-file".to_owned(),
             path.to_string_lossy().into_owned(),
         ]
+    }
+
+    #[test]
+    fn token_bytes_decodes_the_hex_token() {
+        let decoded =
+            bytes("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff").unwrap();
+        assert_eq!(decoded[0], 0x00);
+        assert_eq!(decoded[1], 0x11);
+        assert_eq!(decoded[31], 0xff);
+        assert!(bytes(&"a".repeat(63)).is_err());
+        assert!(bytes(&format!("{}z", "a".repeat(63))).is_err());
     }
 
     #[test]

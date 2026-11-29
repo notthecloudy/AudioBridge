@@ -1,3 +1,4 @@
+mod abp_server;
 mod auth;
 mod capture;
 mod config;
@@ -34,7 +35,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::{RwLock, broadcast, mpsc};
 use tracing::info;
 use transport::AudioTrack;
 
@@ -53,6 +54,7 @@ struct AppState {
     volume: Arc<RwLock<f32>>,
     metrics: Arc<metrics::PipelineMetrics>,
     rate_limiter: Arc<rate_limit::RateLimiter>,
+    abp: Option<abp_server::AbpHandle>,
     _mdns: Option<Arc<mdns_sd::ServiceDaemon>>,
     secure: bool,
 }
@@ -64,10 +66,17 @@ struct Status {
     capture: bool,
     capture_stats: Option<capture::CaptureStats>,
     pipeline: metrics::MetricsSnapshot,
+    abp: Option<AbpStatus>,
     volume: f32,
     format: AudioFormat,
     mode: LatencyMode,
     devices: Vec<DeviceStatus>,
+}
+#[derive(Serialize)]
+struct AbpStatus {
+    port: u16,
+    clients: u64,
+    metrics: metrics::AbpSnapshot,
 }
 #[derive(Serialize)]
 struct DeviceStatus {
@@ -103,6 +112,20 @@ async fn main() -> Result<()> {
             "Pairing page: {scheme}://{}:{}/pair?token={token}",
             host, config.port
         );
+        if config.audio && pairing::valid_abp_host(&host) {
+            match pairing::abp_uri_for_port(
+                &host,
+                config.audio_port,
+                config.port,
+                &token,
+                config.tls_cert.is_some(),
+            ) {
+                Some(uri) => println!("{uri}"),
+                None => println!(
+                    "ABP/1 audio port is assigned at startup; open the pairing page for the iPhone app QR."
+                ),
+            }
+        }
         return Ok(());
     }
     let (events, _) = broadcast::channel(32);
@@ -126,7 +149,7 @@ async fn main() -> Result<()> {
     if capture.is_none() {
         tracing::warn!("system audio capture is unavailable; signaling remains available");
     }
-    let state = AppState {
+    let mut state = AppState {
         token,
         bind: config.bind,
         port: config.port,
@@ -140,16 +163,75 @@ async fn main() -> Result<()> {
         volume: Arc::new(RwLock::new(1.0)),
         metrics: Arc::new(metrics::PipelineMetrics::new()),
         rate_limiter: Arc::new(rate_limit::RateLimiter::new()),
+        abp: None,
         _mdns: mdns,
         secure: config.tls_cert.is_some(),
     };
+    let mut abp_sink = None;
+    if config.audio {
+        let address = SocketAddr::from((config.bind, config.audio_port));
+        match tokio::net::UdpSocket::bind(address).await {
+            Ok(socket) => match socket.local_addr() {
+                Ok(local) => {
+                    let (origin_us, generation) = match state.capture.as_ref().as_ref() {
+                        Some(engine) => (engine.origin_us(), engine.generation()),
+                        None => (
+                            Arc::new(AtomicU64::new(capture::mono_now_us())),
+                            Arc::new(AtomicU64::new(0)),
+                        ),
+                    };
+                    let (abp_tx, abp_rx) = mpsc::channel(8);
+                    let abp_clients = Arc::new(AtomicU64::new(0));
+                    let abp_metrics = Arc::new(metrics::AbpMetrics::new());
+                    let context = abp_server::AbpContext {
+                        token: token::bytes(&state.token)?,
+                        origin_us,
+                        generation,
+                        mode: Arc::clone(&state.mode),
+                        secure: state.secure,
+                        frames: abp_rx,
+                        clients: Arc::clone(&abp_clients),
+                        metrics: Arc::clone(&abp_metrics),
+                    };
+                    tokio::spawn(async move {
+                        if let Err(error) = abp_server::serve(socket, context).await {
+                            tracing::error!(%error, "ABP/1 server stopped");
+                        }
+                    });
+                    info!(
+                        "ABP/1 UDP audio listening on {}:{}",
+                        display_host(config.bind),
+                        local.port()
+                    );
+                    state.abp = Some(abp_server::AbpHandle {
+                        port: local.port(),
+                        clients: Arc::clone(&abp_clients),
+                        metrics: abp_metrics,
+                    });
+                    abp_sink = Some(pump::AbpSink {
+                        tx: abp_tx,
+                        clients: abp_clients,
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not read the bound ABP/1 port");
+                }
+            },
+            Err(error) => {
+                tracing::warn!(%error, port = config.audio_port, "ABP/1 UDP bind failed; the web receiver remains available");
+            }
+        }
+    }
     if let Some(capture) = state.capture.as_ref().as_ref().cloned() {
         pump::spawn(
             capture,
             Arc::clone(&state.mode),
             Arc::clone(&state.tracks),
             Arc::clone(&state.metrics),
+            abp_sink,
         );
+    } else {
+        drop(abp_sink);
     }
     let public = Router::new()
         .route("/", get(index))
@@ -161,6 +243,7 @@ async fn main() -> Result<()> {
     let protected = Router::new()
         .route("/pair", get(pair))
         .route("/pair.svg", get(pair_qr))
+        .route("/pair/ios.svg", get(pair_ios_qr))
         .route("/api/status", get(status))
         .route("/api/metrics", get(metrics))
         .route("/api/diagnostics/tone.wav", get(tone))
@@ -347,7 +430,17 @@ async fn index() -> Html<&'static str> {
     Html(include_str!("../../../web/index.html"))
 }
 async fn pair(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    match pairing::page(&pairing_url(&s, &headers)) {
+    let web = pairing_url(&s, &headers);
+    let abp = s.abp.as_ref().and_then(|handle| {
+        let host = pairing_host(&s, &headers);
+        let host = host_name(&host);
+        pairing::valid_abp_host(host)
+            .then(|| pairing::abp_uri(host, handle.port, s.port, &s.token, s.secure))
+    });
+    let ios_qr = abp
+        .as_ref()
+        .map(|_| format!("/pair/ios.svg?token={}", s.token));
+    match pairing::page(&web, abp.as_deref(), ios_qr.as_deref()) {
         Ok(page) => Html(page).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     }
@@ -355,6 +448,22 @@ async fn pair(State(s): State<AppState>, headers: HeaderMap) -> impl IntoRespons
 
 async fn pair_qr(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     match pairing::qr_svg(&pairing_url(&s, &headers)) {
+        Ok(svg) => ([("content-type", "image/svg+xml; charset=utf-8")], svg).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    }
+}
+
+async fn pair_ios_qr(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let Some(handle) = s.abp.as_ref() else {
+        return (StatusCode::NOT_FOUND, "ABP/1 audio is disabled").into_response();
+    };
+    let host = pairing_host(&s, &headers);
+    let host = host_name(&host);
+    if !pairing::valid_abp_host(host) {
+        return (StatusCode::NOT_FOUND, "no valid host for the iPhone app QR").into_response();
+    }
+    let uri = pairing::abp_uri(host, handle.port, s.port, &s.token, s.secure);
+    match pairing::qr_svg(&uri) {
         Ok(svg) => ([("content-type", "image/svg+xml; charset=utf-8")], svg).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     }
@@ -421,6 +530,11 @@ async fn status(State(s): State<AppState>) -> impl IntoResponse {
         capture: capture_ready,
         capture_stats,
         pipeline: s.metrics.snapshot(),
+        abp: s.abp.as_ref().map(|handle| AbpStatus {
+            port: handle.port,
+            clients: handle.clients.load(Ordering::Relaxed),
+            metrics: handle.metrics.snapshot(),
+        }),
         volume: *s.volume.read().await,
         format,
         mode,
@@ -439,7 +553,17 @@ async fn status(State(s): State<AppState>) -> impl IntoResponse {
 }
 
 async fn metrics(State(s): State<AppState>) -> impl IntoResponse {
-    Json(s.metrics.snapshot()).into_response()
+    let mut snapshot =
+        serde_json::to_value(s.metrics.snapshot()).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(handle) = &s.abp
+        && let Some(object) = snapshot.as_object_mut()
+    {
+        object.insert(
+            "abp".to_owned(),
+            serde_json::to_value(handle.metrics.snapshot()).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    Json(snapshot).into_response()
 }
 
 async fn source_list() -> impl IntoResponse {

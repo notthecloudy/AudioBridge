@@ -5,12 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+audiobridge-abp = { path = "../abp" }
 audiobridge-core = { path = "../core" }
 anyhow.workspace = true
 bytes.workspace = true
 opus.workspace = true
 webrtc.workspace = true
-cpal.workspace = true
 axum.workspace = true
 axum-server.workspace = true
 rand.workspace = true
@@ -27,3 +27,15 @@ subtle.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cpal.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wasapi.workspace = true
+rubato.workspace = true
+
+# The Windows converter is compiled under `cfg(test)` on every host so its
+# decoding, downmix, and resampling math can be unit-tested without WASAPI.
+[dev-dependencies]
+rubato.workspace = true

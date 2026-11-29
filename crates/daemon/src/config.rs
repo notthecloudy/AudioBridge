@@ -3,6 +3,9 @@ use audiobridge_core::LatencyMode;
 use serde::Deserialize;
 use std::{fs, net::IpAddr, path::PathBuf};
 
+/// Default ABP/1 UDP audio port (§0).
+pub const DEFAULT_AUDIO_PORT: u16 = 47832;
+
 #[derive(Debug, Clone, Deserialize)]
 struct FileConfig {
     bind: Option<String>,
@@ -12,6 +15,8 @@ struct FileConfig {
     mdns: Option<bool>,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
+    audio: Option<bool>,
+    audio_port: Option<u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -23,6 +28,9 @@ pub struct Config {
     pub mdns: bool,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    /// ABP/1 UDP audio transport.
+    pub audio: bool,
+    pub audio_port: u16,
 }
 
 impl Config {
@@ -30,12 +38,14 @@ impl Config {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.iter().any(|arg| arg == "--help" || arg == "-h") {
             println!(
-                "AudioBridge local audio receiver\n\nUsage: audiobridge [--config PATH] [--static-token] [--ephemeral-token] [--token-file PATH] [--show-token] [--rotate-token] [--bind IP] [--port PORT] [--mode low|balanced|music] [--source-node ID] [--mdns] [--tls-cert PATH --tls-key PATH]"
+                "AudioBridge local audio receiver\n\nUsage: audiobridge [--config PATH] [--static-token] [--ephemeral-token] [--token-file PATH] [--show-token] [--rotate-token] [--bind IP] [--port PORT] [--mode low|balanced|music] [--source-node ID] [--mdns] [--audio-port PORT] [--no-audio] [--tls-cert PATH --tls-key PATH]"
             );
 
             std::process::exit(0);
         }
         let file = load_file(config_path(&args)?)?;
+        let audio = parse_audio(&args, &file);
+        let audio_port = parse_audio_port(&args, &file);
         let bind = value(&args, "--bind")
             .or_else(|| std::env::var("AUDIOBRIDGE_BIND").ok())
             .or(file.bind)
@@ -77,8 +87,26 @@ impl Config {
             mdns,
             tls_cert,
             tls_key,
+            audio,
+            audio_port,
         })
     }
+}
+
+/// ABP/1 is on by default; `--no-audio` or `audio = false` disables it.
+fn parse_audio(args: &[String], file: &FileConfig) -> bool {
+    if args.iter().any(|arg| arg == "--no-audio") {
+        return false;
+    }
+    file.audio.unwrap_or(true)
+}
+
+fn parse_audio_port(args: &[String], file: &FileConfig) -> u16 {
+    value(args, "--audio-port")
+        .or_else(|| std::env::var("AUDIOBRIDGE_AUDIO_PORT").ok())
+        .and_then(|value| value.parse().ok())
+        .or(file.audio_port)
+        .unwrap_or(DEFAULT_AUDIO_PORT)
 }
 
 fn config_path(args: &[String]) -> Result<PathBuf> {
@@ -110,6 +138,8 @@ fn load_file(path: PathBuf) -> Result<FileConfig> {
             mdns: None,
             tls_cert: None,
             tls_key: None,
+            audio: None,
+            audio_port: None,
         });
     }
     let text =
@@ -142,8 +172,22 @@ fn value_path(args: &[String], name: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_mode, value};
+    use super::{DEFAULT_AUDIO_PORT, FileConfig, parse_audio, parse_audio_port, parse_mode, value};
     use audiobridge_core::LatencyMode;
+
+    fn file(audio: Option<bool>, audio_port: Option<u16>) -> FileConfig {
+        FileConfig {
+            bind: None,
+            port: None,
+            mode: None,
+            source_node: None,
+            mdns: None,
+            tls_cert: None,
+            tls_key: None,
+            audio,
+            audio_port,
+        }
+    }
 
     #[test]
     fn reads_both_argument_forms() {
@@ -161,5 +205,32 @@ mod tests {
     fn parses_named_modes() {
         assert_eq!(parse_mode("game").unwrap(), LatencyMode::Low);
         assert!(parse_mode("unknown").is_err());
+    }
+
+    #[test]
+    fn audio_defaults_on_and_no_audio_disables_it() {
+        assert!(parse_audio(&[], &file(None, None)));
+        assert!(parse_audio(&[], &file(Some(true), None)));
+        assert!(!parse_audio(&["--no-audio".into()], &file(None, None)));
+        assert!(!parse_audio(
+            &["--no-audio".into()],
+            &file(Some(true), None)
+        ));
+        assert!(!parse_audio(&[], &file(Some(false), None)));
+    }
+
+    #[test]
+    fn audio_port_defaults_and_precedence() {
+        assert_eq!(DEFAULT_AUDIO_PORT, 47832);
+        assert_eq!(
+            parse_audio_port(&["--audio-port".into(), "5000".into()], &file(None, None)),
+            5000
+        );
+        assert_eq!(
+            parse_audio_port(&["--audio-port=5001".into()], &file(None, Some(6000))),
+            5001
+        );
+        assert_eq!(parse_audio_port(&[], &file(None, Some(6000))), 6000);
+        assert_eq!(parse_audio_port(&[], &file(None, None)), DEFAULT_AUDIO_PORT);
     }
 }

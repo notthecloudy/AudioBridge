@@ -5,6 +5,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
         mpsc::{SyncSender, TrySendError, sync_channel},
     },
     time::{Duration, Instant},
@@ -27,12 +28,20 @@ struct PcmFrame {
     mode: LatencyMode,
 }
 
-struct EncodedFrame {
-    data: Bytes,
-    /// Kept for the future ABP/1 UDP path; WebRTC cannot represent capture time.
-    #[allow(dead_code)]
-    timestamp_us: u64,
-    frame_ms: u8,
+#[derive(Clone)]
+pub(crate) struct EncodedFrame {
+    pub(crate) data: Bytes,
+    /// Capture-clock microseconds of the first sample. ABP maps this to 48 kHz
+    /// media time; WebRTC cannot represent it.
+    pub(crate) timestamp_us: u64,
+    pub(crate) frame_ms: u8,
+}
+
+/// ABP/1 fanout sink. `clients` is shared with the UDP server, which updates it
+/// as sessions are established and dropped.
+pub struct AbpSink {
+    pub tx: mpsc::Sender<EncodedFrame>,
+    pub clients: Arc<AtomicU64>,
 }
 
 pub fn spawn(
@@ -40,9 +49,11 @@ pub fn spawn(
     mode: Arc<RwLock<LatencyMode>>,
     tracks: Arc<tokio::sync::RwLock<HashMap<u64, AudioTrack>>>,
     metrics: Arc<PipelineMetrics>,
+    abp: Option<AbpSink>,
 ) {
     let (pcm_tx, pcm_rx) = sync_channel::<PcmFrame>(ENCODE_QUEUE);
     let (encoded_tx, mut encoded_rx) = mpsc::channel::<EncodedFrame>(PACED_QUEUE);
+    let abp_clients = abp.as_ref().map(|sink| Arc::clone(&sink.clients));
 
     let initial_mode = read_mode(&mode);
     let encoder_metrics = Arc::clone(&metrics);
@@ -59,6 +70,7 @@ pub fn spawn(
     // network and WebRTC scheduling.
     let capture_tracks = Arc::clone(&tracks);
     let capture_metrics = Arc::clone(&metrics);
+    let capture_abp_clients = abp_clients.clone();
     tokio::spawn(async move {
         let channels = capture.channels().max(1) as usize;
         let sample_rate = capture.sample_rate().max(1) as u64;
@@ -80,7 +92,10 @@ pub fn spawn(
             let wait = stall_timeout(stalled, frame_duration);
 
             let waited = tokio::time::timeout(wait, capture.wait_for_data()).await;
-            let connected = !capture_tracks.read().await.is_empty();
+            let connected = !capture_tracks.read().await.is_empty()
+                || capture_abp_clients
+                    .as_ref()
+                    .is_some_and(|clients| clients.load(Ordering::Relaxed) > 0);
 
             if waited.is_err() {
                 if !connected {
@@ -113,9 +128,13 @@ pub fn spawn(
                     capture.update_levels(rms, peak);
                 }
                 if !connected {
+                    capture.recycle_samples(chunk.samples);
                     continue;
                 }
-                let dropped = assembler.push(chunk.samples, chunk.timestamp_us, frame_samples);
+                let dropped = assembler.push(&chunk.samples, chunk.timestamp_us, frame_samples);
+                // The assembler copied the samples; hand the buffer back so
+                // the capture thread does not allocate per packet.
+                capture.recycle_samples(chunk.samples);
                 for _ in 0..dropped {
                     capture_metrics.frame_dropped();
                 }
@@ -140,8 +159,8 @@ pub fn spawn(
         }
     });
 
-    // Fanout task: owns pacing and track writes. Drop-to-newest bounds latency
-    // when the writer falls behind.
+    // Fanout task: owns pacing and track/ABP writes. Drop-to-newest bounds
+    // latency when the writer falls behind.
     let fanout_tracks = Arc::clone(&tracks);
     let fanout_metrics = Arc::clone(&metrics);
     tokio::spawn(async move {
@@ -156,7 +175,7 @@ pub fn spawn(
                 next_send = None;
                 last_frame_ms = Some(encoded.frame_ms);
             }
-            if fanout_tracks.read().await.is_empty() {
+            if !fanout_connected(&fanout_tracks, abp.as_ref()).await {
                 next_send = None;
                 continue;
             }
@@ -177,7 +196,7 @@ pub fn spawn(
                 }
                 last_frame_ms = Some(encoded.frame_ms);
                 let duration = Duration::from_millis(u64::from(encoded.frame_ms));
-                if !write_to_tracks(&fanout_tracks, &encoded, &fanout_metrics).await {
+                if !fanout_frame(&fanout_tracks, abp.as_ref(), &encoded, &fanout_metrics).await {
                     next_send = None;
                     continue;
                 }
@@ -188,7 +207,7 @@ pub fn spawn(
             if deadline > now {
                 tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
             }
-            if !write_to_tracks(&fanout_tracks, &encoded, &fanout_metrics).await {
+            if !fanout_frame(&fanout_tracks, abp.as_ref(), &encoded, &fanout_metrics).await {
                 next_send = None;
                 continue;
             }
@@ -225,13 +244,27 @@ fn try_send_frame(tx: &SyncSender<PcmFrame>, frame: PcmFrame, metrics: &Pipeline
     }
 }
 
-async fn write_to_tracks(
+async fn fanout_connected(
     tracks: &tokio::sync::RwLock<HashMap<u64, AudioTrack>>,
+    abp: Option<&AbpSink>,
+) -> bool {
+    if !tracks.read().await.is_empty() {
+        return true;
+    }
+    abp.is_some_and(|sink| sink.clients.load(Ordering::Relaxed) > 0)
+}
+
+/// Write one encoded frame to every WebRTC track and to the ABP sink. Returns
+/// false when there is no destination at all.
+async fn fanout_frame(
+    tracks: &tokio::sync::RwLock<HashMap<u64, AudioTrack>>,
+    abp: Option<&AbpSink>,
     encoded: &EncodedFrame,
     metrics: &PipelineMetrics,
 ) -> bool {
     let connected: Vec<AudioTrack> = tracks.read().await.values().cloned().collect();
-    if connected.is_empty() {
+    let abp_active = abp.is_some_and(|sink| sink.clients.load(Ordering::Relaxed) > 0);
+    if connected.is_empty() && !abp_active {
         return false;
     }
     for track in connected {
@@ -239,6 +272,17 @@ async fn write_to_tracks(
         {
             metrics.write_failed();
             tracing::debug!(%error, "audio frame dropped");
+        }
+    }
+    if abp_active && let Some(sink) = abp {
+        match sink.tx.try_send(encoded.clone()) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                // The ABP server is behind; drop-to-newest already bounds the
+                // encoder queue, so count this as a dropped frame.
+                metrics.frame_dropped();
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
         }
     }
     metrics.frame_paced();
@@ -277,14 +321,17 @@ impl Assembler {
 
     /// Append captured samples and return how many per-channel frames had to be
     /// dropped to stay within the two-frame budget plus headroom.
-    fn push(&mut self, samples: Vec<f32>, timestamp_us: u64, frame_samples: usize) -> u64 {
+    fn push(&mut self, samples: &[f32], timestamp_us: u64, frame_samples: usize) -> u64 {
         if samples.is_empty() {
             return 0;
         }
+        // Only the first sample of a buffered run carries the true capture
+        // timestamp; a packet that merely tops up a carried partial frame must
+        // not restamp the audio that is already waiting.
         if self.pcm.is_empty() {
             self.pcm_timestamp = Some(timestamp_us);
         }
-        self.pcm.extend(samples);
+        self.pcm.extend(samples.iter().copied());
         // Two frames of budget plus one frame of headroom: a just-drained
         // quantum may exceed the budget, and the pop loop consumes it before
         // the next push. Real bursts still trim to the newest audio.
@@ -298,7 +345,14 @@ impl Assembler {
         let samples: Vec<f32> = self.pcm.drain(..frame_samples).collect();
         let timestamp_us = self.pcm_timestamp.unwrap_or(self.next_timestamp);
         self.next_timestamp = timestamp_us + u64::from(frame_ms) * 1_000;
-        self.pcm_timestamp = Some(self.next_timestamp);
+        // A carried partial frame keeps the timestamp derived from the frame
+        // that just played; when nothing is left, drop the stamp so the next
+        // push records the true capture timestamp of its first sample.
+        self.pcm_timestamp = if self.pcm.is_empty() {
+            None
+        } else {
+            Some(self.next_timestamp)
+        };
         Some((samples, timestamp_us))
     }
 
@@ -392,20 +446,25 @@ mod tests {
     #[test]
     fn assembler_emits_an_exact_frame() {
         let mut assembler = Assembler::new(2, 48_000);
-        assembler.push(vec![0.5; 960], 1_000, 960);
+        assembler.push(&[0.5; 960], 1_000, 960);
         let (samples, timestamp_us) = assembler.pop(960, 10).expect("one whole frame");
         assert_eq!(samples.len(), 960);
         assert!(samples.iter().all(|sample| *sample == 0.5));
         assert_eq!(timestamp_us, 1_000);
         assert!(assembler.pop(960, 10).is_none());
+        // An empty assembler takes the next chunk's capture timestamp instead
+        // of the synthetic one derived from the frame that just played.
+        assembler.push(&[0.25; 960], 5_000, 960);
+        let (_, timestamp_us) = assembler.pop(960, 10).expect("next frame");
+        assert_eq!(timestamp_us, 5_000);
     }
 
     #[test]
     fn assembler_carries_a_partial_frame() {
         let mut assembler = Assembler::new(2, 48_000);
-        assembler.push(vec![0.5; 480], 1_000, 960);
+        assembler.push(&[0.5; 480], 1_000, 960);
         assert!(assembler.pop(960, 10).is_none());
-        assembler.push(vec![0.5; 480], 6_000, 960);
+        assembler.push(&[0.5; 480], 6_000, 960);
         let (samples, timestamp_us) = assembler.pop(960, 10).expect("completed frame");
         assert_eq!(samples.len(), 960);
         assert_eq!(timestamp_us, 1_000);
@@ -414,7 +473,7 @@ mod tests {
     #[test]
     fn assembler_mode_switch_clears_partial_pcm() {
         let mut assembler = Assembler::new(2, 48_000);
-        assembler.push(vec![0.5; 480], 1_000, 960);
+        assembler.push(&[0.5; 480], 1_000, 960);
         assembler.reset();
         assert!(assembler.pcm.is_empty());
         assert_eq!(assembler.pcm_timestamp, None);
@@ -424,7 +483,7 @@ mod tests {
     #[test]
     fn assembler_stall_pads_a_partial_frame() {
         let mut assembler = Assembler::new(2, 48_000);
-        assembler.push(vec![0.25; 300], 5_000, 960);
+        assembler.push(&[0.25; 300], 5_000, 960);
         let (samples, timestamp_us) = assembler.stall(960, 10);
         assert_eq!(samples.len(), 960);
         assert_eq!(timestamp_us, 5_000);
@@ -439,7 +498,7 @@ mod tests {
         let mut assembler = Assembler::new(2, 48_000);
         let mut dropped = 0;
         for index in 0..10 {
-            dropped += assembler.push(vec![index as f32; 960], 1_000 + index * 10_000, 960);
+            dropped += assembler.push(&[index as f32; 960], 1_000 + index * 10_000, 960);
         }
         // Ten 480-frame chunks pushed into a three-frame budget; the oldest
         // seven were dropped, so the buffer starts at 71 ms.
@@ -455,8 +514,8 @@ mod tests {
         // Two 1024-frame PipeWire quanta (2048 interleaved samples each)
         // drained before the pop loop runs. With a 20 ms frame budget the
         // extra headroom must keep all of it.
-        let dropped = assembler.push(vec![0.25; 2_048], 0, 1_920)
-            + assembler.push(vec![0.5; 2_048], 20_000, 1_920);
+        let dropped =
+            assembler.push(&[0.25; 2_048], 0, 1_920) + assembler.push(&[0.5; 2_048], 20_000, 1_920);
         assert_eq!(dropped, 0);
         assert_eq!(assembler.pop(1_920, 20).map(|(_, ts)| ts), Some(0));
         assert_eq!(assembler.pop(1_920, 20).map(|(_, ts)| ts), Some(20_000));
@@ -467,7 +526,7 @@ mod tests {
     fn assembler_trims_a_150ms_burst_to_newest() {
         let mut assembler = Assembler::new(2, 48_000);
         let burst: Vec<f32> = (0..14_400).map(|index| index as f32).collect();
-        let dropped = assembler.push(burst, 0, 1_920);
+        let dropped = assembler.push(&burst, 0, 1_920);
         // 150 ms at 20 ms frames is 7.5 frames; trim to the three-frame budget
         // and keep the newest audio.
         assert_eq!(dropped, (14_400 - 5_760) / 2);

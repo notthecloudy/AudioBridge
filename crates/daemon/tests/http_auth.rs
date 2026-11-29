@@ -1,12 +1,12 @@
 //! End-to-end checks for the daemon's authentication middleware and rate
-//! limiter. The daemon is spawned as a real process so the router wiring,
-//! `ConnectInfo` extraction, and static token file handling are exercised
-//! together.
+//! limiter, plus the ABP/1 UDP loopback handshake. The daemon is spawned as a
+//! real process so the router wiring, `ConnectInfo` extraction, static token
+//! file handling, and UDP server startup are exercised together.
 
 use std::{
     fs,
     io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UdpSocket},
     path::PathBuf,
     process::{Child, Command, Stdio},
     thread,
@@ -66,6 +66,8 @@ fn spawn_daemon(label: &str) -> (Daemon, u16) {
             .arg("127.0.0.1")
             .arg("--port")
             .arg(port.to_string())
+            .arg("--audio-port")
+            .arg("0")
             .arg("--static-token")
             .env("AUDIOBRIDGE_TOKEN_FILE", &token_path)
             .env("AUDIOBRIDGE_STATIC_TOKEN", "1")
@@ -177,6 +179,12 @@ fn parse_response(raw: &str) -> Response {
     }
 }
 
+fn recv_abp(socket: &UdpSocket) -> Vec<u8> {
+    let mut buffer = [0u8; 2048];
+    let (length, _) = socket.recv_from(&mut buffer).expect("receive ABP datagram");
+    buffer[..length].to_vec()
+}
+
 #[test]
 fn static_routes_are_public_and_api_requires_a_token() {
     let (_daemon, port) = spawn_daemon("auth");
@@ -217,6 +225,13 @@ fn static_routes_are_public_and_api_requires_a_token() {
     let pair = http(port, "GET", &format!("/pair?token={TOKEN}"), None);
     assert_eq!(pair.status, 200);
     assert_eq!(pair.header("cache-control"), Some("no-store"));
+
+    let ios_qr_without_token = http(port, "GET", "/pair/ios.svg", None);
+    assert_eq!(ios_qr_without_token.status, 401);
+    let ios_qr = http(port, "GET", &format!("/pair/ios.svg?token={TOKEN}"), None);
+    assert_eq!(ios_qr.status, 200);
+    assert!(ios_qr.body.contains("<svg"));
+    assert_eq!(ios_qr.header("cache-control"), Some("no-store"));
 }
 
 #[test]
@@ -240,4 +255,159 @@ fn repeated_auth_failures_are_rate_limited() {
         blocked.is_some(),
         "expected a 429 within {attempts} unauthenticated requests"
     );
+}
+
+#[test]
+fn abp_loopback_handshake_keepalive_and_bad_token() {
+    use audiobridge_abp::{
+        crypto,
+        header::{Direction, HEADER_LEN, Header, Kind},
+        packet::{
+            self, Accept, Auth, Challenge, ErrorPacket, Hello, Keepalive, KeepaliveAck, codes,
+        },
+    };
+
+    let (_daemon, port) = spawn_daemon("abp");
+    let status = http(port, "GET", &format!("/api/status?token={TOKEN}"), None);
+    assert_eq!(status.status, 200);
+    let status: serde_json::Value = serde_json::from_str(&status.body).expect("status JSON");
+    let abp_port = status["abp"]["port"]
+        .as_u64()
+        .expect("ABP port in /api/status") as u16;
+
+    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind ABP test socket");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set UDP read timeout");
+    let server = ("127.0.0.1", abp_port);
+    let token = crypto::token_bytes(TOKEN).expect("token");
+
+    let hello = Hello {
+        client_nonce: [0x11; 16],
+        t0_us: 1_000_000,
+        proto_min: 1,
+        proto_max: 1,
+        mode: 1,
+        flags: 0,
+        name: "loopback".to_owned(),
+    };
+    socket
+        .send_to(&hello.datagram().expect("HELLO datagram"), server)
+        .expect("send HELLO");
+
+    let challenge_datagram = recv_abp(&socket);
+    let challenge_header =
+        Header::parse(&challenge_datagram, Direction::ServerToClient).expect("CHALLENGE header");
+    assert_eq!(challenge_header.kind, Kind::Challenge);
+    let challenge =
+        Challenge::decode(&challenge_datagram[HEADER_LEN..]).expect("CHALLENGE payload");
+    assert_eq!(challenge.client_nonce, hello.client_nonce);
+    assert_eq!(challenge.t0_us, hello.t0_us);
+
+    let auth = Auth {
+        client_nonce: challenge.client_nonce,
+        server_nonce: challenge.server_nonce,
+        auth_hmac: crypto::auth_hmac(&token, &challenge.client_nonce, &challenge.server_nonce),
+        t3_us: 1_000_500,
+    };
+    socket
+        .send_to(
+            &auth
+                .datagram(challenge_header.session)
+                .expect("AUTH datagram"),
+            server,
+        )
+        .expect("send AUTH");
+
+    let accept_datagram = recv_abp(&socket);
+    let accept_header =
+        Header::parse(&accept_datagram, Direction::ServerToClient).expect("ACCEPT header");
+    assert_eq!(accept_header.kind, Kind::Accept);
+    let keys = crypto::Keys::derive(&token, &challenge.client_nonce, &challenge.server_nonce)
+        .expect("derive keys");
+    let accept_header_bytes: [u8; HEADER_LEN] = accept_datagram[..HEADER_LEN]
+        .try_into()
+        .expect("header bytes");
+    let accept_plaintext = crypto::open(
+        &keys.ctrl_s2c,
+        &accept_header_bytes,
+        &accept_datagram[HEADER_LEN..],
+    )
+    .expect("decrypt ACCEPT");
+    let accept = Accept::decode(&accept_plaintext).expect("ACCEPT payload");
+    assert_eq!(accept.session_id, accept_header.session);
+    assert_eq!(accept.frame_ms, 20);
+    assert_eq!(accept.keepalive_ms, 5000);
+
+    let keepalive = Keepalive { t0_us: 2_000_000 };
+    let keepalive_payload = keepalive.encode();
+    let keepalive_header = packet::header(
+        Kind::Keepalive,
+        accept.session_id,
+        0,
+        1,
+        keepalive_payload.len(),
+    )
+    .expect("KEEPALIVE header");
+    let keepalive_datagram = crypto::seal(&keys.ctrl_c2s, &keepalive_header, &keepalive_payload)
+        .expect("seal KEEPALIVE");
+    socket
+        .send_to(&keepalive_datagram, server)
+        .expect("send KEEPALIVE");
+
+    let ack_datagram = recv_abp(&socket);
+    let ack_header = Header::parse(&ack_datagram, Direction::ServerToClient).expect("ACK header");
+    assert_eq!(ack_header.kind, Kind::KeepaliveAck);
+    let ack_header_bytes: [u8; HEADER_LEN] =
+        ack_datagram[..HEADER_LEN].try_into().expect("header bytes");
+    let ack_plaintext = crypto::open(
+        &keys.ctrl_s2c,
+        &ack_header_bytes,
+        &ack_datagram[HEADER_LEN..],
+    )
+    .expect("decrypt KEEPALIVE_ACK");
+    let ack = KeepaliveAck::decode(&ack_plaintext).expect("ACK payload");
+    assert_eq!(ack.t0_echo, keepalive.t0_us);
+
+    // A fresh handshake with a wrong token must fail with AUTH_FAILED.
+    let bad_hello = Hello {
+        client_nonce: [0x22; 16],
+        t0_us: 1_100_000,
+        ..hello
+    };
+    socket
+        .send_to(&bad_hello.datagram().expect("HELLO datagram"), server)
+        .expect("send bad HELLO");
+    let bad_challenge_datagram = recv_abp(&socket);
+    let bad_challenge_header = Header::parse(&bad_challenge_datagram, Direction::ServerToClient)
+        .expect("bad CHALLENGE header");
+    let bad_challenge =
+        Challenge::decode(&bad_challenge_datagram[HEADER_LEN..]).expect("bad CHALLENGE payload");
+    let mut bad_token = token;
+    bad_token[0] ^= 0xff;
+    let bad_auth = Auth {
+        client_nonce: bad_challenge.client_nonce,
+        server_nonce: bad_challenge.server_nonce,
+        auth_hmac: crypto::auth_hmac(
+            &bad_token,
+            &bad_challenge.client_nonce,
+            &bad_challenge.server_nonce,
+        ),
+        t3_us: 1_100_500,
+    };
+    socket
+        .send_to(
+            &bad_auth
+                .datagram(bad_challenge_header.session)
+                .expect("AUTH datagram"),
+            server,
+        )
+        .expect("send bad AUTH");
+
+    let error_datagram = recv_abp(&socket);
+    let error_header =
+        Header::parse(&error_datagram, Direction::ServerToClient).expect("ERROR header");
+    assert_eq!(error_header.kind, Kind::Error);
+    let error = ErrorPacket::decode(&error_datagram[HEADER_LEN..]).expect("ERROR payload");
+    assert_eq!(error.code, codes::AUTH_FAILED);
 }

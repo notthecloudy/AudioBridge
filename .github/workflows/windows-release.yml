@@ -1,29 +1,36 @@
 name: Windows release
 
 on:
-  workflow_dispatch:
   push:
-    tags:
-      - 'v*'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-windows:
     runs-on: windows-latest
+    env:
+      # audiopus_sys builds libopus through CMake; newer CMake versions reject
+      # its old policy minimum unless this compatibility floor is set.
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
           targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
       - name: Build release executable
         run: cargo build --release --target x86_64-pc-windows-msvc -p audiobridge-daemon
-      - name: Package executable
+      - name: Unit tests
+        # Hosted runners have no audio device. These are the pure conversion
+        # and daemon unit tests only; WASAPI loopback needs real hardware.
+        run: cargo test --workspace
+      - name: Package
         shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist\windows-x64 | Out-Null
-          Copy-Item target\x86_64-pc-windows-msvc\release\audiobridge-daemon.exe dist\windows-x64\audiobridge.exe
-          Copy-Item README.md dist\windows-x64\README.md
-          Compress-Archive -Path dist\windows-x64\* -DestinationPath dist\audiobridge-windows-x64.zip
+        run: ./packaging/build-windows.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: audiobridge-windows-x64

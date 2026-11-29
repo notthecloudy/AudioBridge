@@ -1,0 +1,81 @@
+name: AudioBridge
+
+options:
+  bundleIdPrefix: dev.audiobridge
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    CLANG_ENABLE_MODULES: YES
+
+targets:
+  AudioBridge:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: AudioBridge
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.audiobridge.app
+        PRODUCT_NAME: AudioBridge
+        INFOPLIST_FILE: AudioBridge/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MACCATALYST: NO
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: ""
+        DEVELOPMENT_TEAM: ""
+        ENABLE_BITCODE: NO
+        SWIFT_EMIT_LOC_STRINGS: NO
+        ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS: NO
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/Vendor/opus/include"
+        SWIFT_OBJC_BRIDGING_HEADER: "AudioBridge/Support/AudioBridge-Bridging-Header.h"
+        LIBRARY_SEARCH_PATHS[sdk=iphoneos*]:
+          - "$(SRCROOT)/Vendor/opus/device/lib"
+        LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]:
+          - "$(SRCROOT)/Vendor/opus/simulator/lib"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lopus"
+
+  AudioBridgeTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: AudioBridgeTests
+    dependencies:
+      - target: AudioBridge
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.audiobridge.app.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/AudioBridge.app/AudioBridge"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: ""
+        DEVELOPMENT_TEAM: ""
+
+schemes:
+  AudioBridge:
+    build:
+      targets:
+        AudioBridge: all
+        AudioBridgeTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      gatherCoverageData: false
+      targets:
+        - AudioBridgeTests

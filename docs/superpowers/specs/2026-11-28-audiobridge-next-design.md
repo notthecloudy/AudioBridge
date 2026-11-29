@@ -222,6 +222,8 @@ A `CaptureBackend` trait with `start`, `stop`, `stats`, and a device-change noti
 
 **Phase 4 — optional:** UDP discovery beacon, per-app Windows capture, macOS Core Audio Tap, lossless mode, multi-room.
 
+**Implementation status (Phase 2/3):** ABP/1 is normative in `docs/abp1.md`. Windows first-class capture is implemented (WASAPI loopback, format conversion/resampling, device-change and sleep/resume supervisor, per-user PowerShell installer, firewall rules, unsigned CI package); the tray app remains deferred. The native SwiftUI iOS receiver is implemented (ABP/1 client, libopus, `AVAudioSourceNode`, jitter/FEC/PLC, QR/photo/manual pairing, Keychain) with an unsigned-IPA GitHub Actions workflow. Hardware acceptance on the real Windows PC and iPhone/LiveContainer is still pending.
+
 ## 7. Acceptance criteria
 
 **Phase 1A — accepted in this commit:**

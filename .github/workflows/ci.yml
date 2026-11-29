@@ -4,6 +4,12 @@ on:
   push:
   pull_request:
 
+# audiopus_sys builds Opus with `cmake_minimum_required(3.1)`, which CMake 4.x
+# rejects unless a policy floor is set. Keep it workflow-wide so the Windows and
+# macOS jobs (which build the same dependency) match the Linux job.
+env:
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+
 jobs:
   linux:
     runs-on: ubuntu-latest
@@ -38,9 +44,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Check
         run: cargo check --workspace
+      - name: Clippy
+        run: cargo clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings
 
   macos:
     runs-on: macos-latest

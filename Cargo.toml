@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/daemon"]
+members = ["crates/abp", "crates/core", "crates/daemon"]
 resolver = "2"
 
 [workspace.package]
@@ -28,3 +28,6 @@ mdns-sd = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 pipewire = "0.10.1"
 subtle = "2"
+ring = "0.17"
+wasapi = "0.27"
+rubato = "5.1"

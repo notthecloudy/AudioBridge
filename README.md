@@ -5,8 +5,10 @@ AudioBridge is a local-network PC audio receiver for phones and tablets. The Rus
 ## Features
 
 - Linux PipeWire sink-monitor capture with an explicit 48 kHz stereo F32LE contract.
+- Windows WASAPI loopback capture with format conversion, 5.1 downmix, and device-change/sleep-resume restart.
 - Three audio profiles: `low` (10 ms, 128 kbps, FEC), `balanced` (20 ms, 192 kbps, FEC, default), and `music` (20 ms, 256 kbps).
 - Callback-driven capture, bounded queueing, paced WebRTC writes, and shared encoding for multiple receivers.
+- Native iOS audio over ABP/1 UDP (default port `47832`), with the browser WebRTC receiver as the fallback.
 - Automatic mobile reconnect with exponential backoff.
 - Background-friendly mobile playback initialization, visibility recovery, and Media Session controls.
 - Installable mobile PWA with app icon, safe-area layout, and offline shell.
@@ -37,9 +39,13 @@ That command prints the receiver URL (`http://HOST:8765/?token=...`) on the firs
 
 Configuration is loaded from `~/.config/audiobridge/config.toml` when present. CLI flags override environment variables, which override the file. Copy `packaging/audiobridge.config.toml.example` as a starting point.
 
+### Native iOS app (ABP/1)
+
+The daemon also serves the native iOS receiver over **ABP/1 UDP on port `47832`** by default. `audiobridge pair` and the `/pair` page emit a second QR for the app; `/pair/ios.svg` renders only the ABP QR. The browser receiver remains the fallback. Disable the UDP transport with `--no-audio` (or `audio = false` in the TOML file). Change the port with `--audio-port PORT`, `audio_port` in the TOML file, or `AUDIOBRIDGE_AUDIO_PORT`. Allow inbound **UDP 47832** (or the configured port) through the host firewall; on Windows the installer's firewall rule covers it. The pairing QR contains the token, so treat it as a secret.
+
 ### Authentication
 
-Every control and data route requires the 64-character token: `/api/*` (including `/api/status`, `/api/metrics`, `/api/sources`, `/api/settings`, `/api/volume`, and `/api/diagnostics/tone.wav`), `/pair`, `/pair.svg`, and `/ws`. Present it either way:
+Every control and data route requires the 64-character token: `/api/*` (including `/api/status`, `/api/metrics`, `/api/sources`, `/api/settings`, `/api/volume`, and `/api/diagnostics/tone.wav`), `/pair`, `/pair.svg`, `/pair/ios.svg`, and `/ws`. Present it either way:
 
 - Query string: `?token=TOKEN` (used by QR links, the receiver, and the WebSocket).
 - Header: `Authorization: Bearer TOKEN` (used by `curl` and scripts).
@@ -96,16 +102,37 @@ cargo test --release -p audiobridge-daemon opus_throughput_benchmark -- --ignore
 
 The authenticated `/api/diagnostics/tone.wav` endpoint generates a deterministic WAV test tone for capture, clipping, and latency experiments. The tests cover packet corruption, ordering and duplicate handling, bounded capture queues, PipeWire chunk boundaries, preset encoder configuration, metrics, QR generation, test-tone WAV generation, Opus encoding, and tone round trips. The benchmark measures encoder throughput but does not replace physical LAN latency and packet-loss testing.
 
-### Windows build
+### Windows install and build
 
-A Windows x64 package script is provided at `packaging/build-windows.ps1`. Run it from a Windows machine with Rustup and the MSVC Build Tools installed:
+Build a Windows x64 package on Windows with Rustup and the MSVC Build Tools:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass
 .\packaging\build-windows.ps1
 ```
 
-It creates `dist\audiobridge-windows-x64.zip` containing `audiobridge.exe`. From Linux, MinGW builds are available with `./packaging/build-windows.sh`; this creates `dist/audiobridge-windows-x64-gnu.zip`. The generated GNU executable was exercised under Wine for CLI behavior, static-token persistence, and daemon startup. HTTP checks must now authenticate: `/api/status` without a token returns `401`, and the same request with `?token=...` or `Authorization: Bearer ...` succeeds. Native Windows WASAPI loopback fidelity still requires testing on Windows hardware.
+From Linux, a MinGW build is available with `./packaging/build-windows.sh` (archive: `dist/audiobridge-windows-x64-gnu.zip`). Both scripts create `dist/windows-x64` and a zip containing `audiobridge.exe`, `README.md`, `install.ps1`, `uninstall.ps1`, and `pair.cmd`.
+
+Install per user, with no administrator rights:
+
+```powershell
+Expand-Archive audiobridge-windows-x64.zip -DestinationPath audiobridge
+cd audiobridge
+.\install.ps1                 # optional: .\install.ps1 -Autostart
+audiobridge pair
+```
+
+`install.ps1` copies the app to `%LOCALAPPDATA%\AudioBridge`, adds that folder to the user PATH, creates a Start Menu shortcut, and optionally registers autostart under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. It does not install a Windows service. Adding inbound firewall rules for TCP 8765 and UDP 47832 normally needs elevation; if the script cannot add them, it prints the exact elevated `New-NetFirewallRule` commands, and the first launch may instead show the standard Windows Firewall prompt. `uninstall.ps1` removes the app, shortcut, PATH entry, autostart entry, and tries to remove the firewall rules.
+
+Start the daemon from the Start Menu shortcut (it opens a console window) or run:
+
+```powershell
+audiobridge --static-token --mode balanced
+```
+
+Then `audiobridge pair` (or `pair.cmd` in the install folder) prints the phone URL. The tray app is deferred, so the daemon remains a console process; closing the window stops it.
+
+Known Windows limitations: there is no tray app or Windows service yet; WASAPI fidelity on Bluetooth endpoints, 5.1 devices, DRM-protected audio, and sleep/resume still needs a real Windows machine (hosted CI has no audio device and runs unit tests only); channel counts other than mono, stereo, and 5.1 are rejected and reported as capture unavailable.
 
 The Music profile remains high-quality Opus rather than mathematically lossless PCM. The receiver EQ and limiter are client-side Web Audio processing, so they do not add server bandwidth or encode cost. A true lossless PCM/DataChannel mode is intentionally separate work because it needs negotiated flow control and substantially higher LAN bandwidth.
 
@@ -124,13 +151,13 @@ The network helper requires `tc` and `sudo`, plus a token from `$AUDIOBRIDGE_TOK
 
 Linux uses the native PipeWire backend and captures the default sink monitor with `STREAM_CAPTURE_SINK=true`. It requests and enforces 48 kHz stereo F32LE; it disables capture rather than silently resampling or misinterpreting audio. Debian-family systems need `libpipewire-0.3-dev` and PipeWire/WirePlumber at runtime.
 
-Windows uses CPAL's WASAPI host loopback behavior: it builds an input stream from the default output device using the output device's `default_output_config()`, which maps to `AUDCLNT_STREAMFLAGS_LOOPBACK`. This implementation is target-gated and research-backed but must be compiled and exercised on Windows hardware before production claims.
+Windows uses native WASAPI loopback on the default render endpoint in shared mode, with a ~10 ms event-driven buffer. It accepts 44.1/48/96 kHz, 16/24/32-bit integer or f32 samples, and mono/stereo/5.1 layouts, then converts to the 48 kHz stereo f32 pipeline contract. 5.1 is downmixed with `-3 dB` center/surround and `-6 dB` LFE coefficients, clamped, and denormal-flushed. A watchdog polls the default render endpoint every second and restarts the client after a device change, stream error, or a sleep/resume stall. Unsupported formats leave `format_valid` false and are reported as capture unavailable with a warning. This path must still be exercised on real Windows hardware before production claims.
 
 macOS currently fails explicitly instead of treating the default output device as an input. The researched native path is Apple's Core Audio Tap API introduced for system/process capture on macOS 14.4+, which requires a dedicated adapter and user audio-capture permission. It is not falsely represented as complete here.
 
 For direct TLS/WSS, set both `tls_cert` and `tls_key` in the TOML file (or `AUDIOBRIDGE_TLS_CERT` and `AUDIOBRIDGE_TLS_KEY`). The daemon then serves HTTPS and the browser automatically upgrades signaling to WSS. Use a certificate whose SAN includes the hostname/IP used by the phone; self-signed certificates may require one-time browser trust. Do not expose the service directly to the internet.
 
-The `/pair` page and `/pair.svg` endpoint generate QR codes internally and require the token, so open them through `audiobridge pair`. `pair.sh` remains available for terminal workflows; it prints the URL from `audiobridge pair` and adds a terminal QR code when `qrencode` is installed.
+The `/pair` page, `/pair.svg`, and `/pair/ios.svg` endpoints generate QR codes internally and require the token, so open them through `audiobridge pair`. `pair.sh` remains available for terminal workflows; it prints the URL from `audiobridge pair` and adds a terminal QR code when `qrencode` is installed.
 
 ### Background playback notes
 

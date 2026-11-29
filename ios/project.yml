@@ -65,6 +65,15 @@ targets:
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: ""
         DEVELOPMENT_TEAM: ""
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/Vendor/opus/include"
+        LIBRARY_SEARCH_PATHS[sdk=iphoneos*]:
+          - "$(SRCROOT)/Vendor/opus/device/lib"
+        LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]:
+          - "$(SRCROOT)/Vendor/opus/simulator/lib"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lopus"
 
 schemes:
   AudioBridge:

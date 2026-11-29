@@ -9,8 +9,13 @@ const volumeValue = document.querySelector('#volume-value');
 const bass = document.querySelector('#bass');
 const profileBadge = document.querySelector('#profile-badge');
 const presets = [...document.querySelectorAll('[data-mode]')];
-let token = new URLSearchParams(location.search).get('token') || localStorage.getItem('audiobridge-token');
-if (new URLSearchParams(location.search).get('token')) localStorage.setItem('audiobridge-token', token);
+const urlToken = new URLSearchParams(location.search).get('token');
+let token = urlToken || localStorage.getItem('audiobridge-token');
+if (urlToken) {
+  localStorage.setItem('audiobridge-token', urlToken);
+  history.replaceState({}, '', location.pathname + location.hash);
+}
+let pairingUrl;
 let socket = null;
 let peer = null;
 let audio = null;
@@ -20,15 +25,23 @@ let bassFilter = null;
 let limiter = null;
 let mediaSource = null;
 let receiver = null;
-let lastJitter = 0;
-let driftIntegral = 0;
-let driftCorrection = 1;
+let elementOnly = false;
 let playbackStream = null;
 let reconnectTimer = null;
 let metricsTimer = null;
+let disconnectTimer = null;
 let installPrompt = null;
 let attempts = 0;
-let pairingUrl = location.href;
+
+const JITTER_TARGETS = { Low: 20, Balanced: 40, Music: 60 };
+const jitterTarget = (mode) => JITTER_TARGETS[mode] ?? JITTER_TARGETS.Balanced;
+const applyJitterTarget = (mode) => {
+  const targetMs = jitterTarget(mode);
+  if (!receiver) return targetMs;
+  if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = targetMs;
+  if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = targetMs / 1000;
+  return targetMs;
+};
 
 const setState = (text, live = false) => {
   stateText.textContent = text;
@@ -45,24 +58,25 @@ const setVolume = (value) => {
   const level = Number(value);
   volume.value = String(level);
   volumeValue.textContent = `${Math.round(level * 100)}%`;
-  if (audio) audio.volume = level;
+  if (elementOnly && audio) audio.volume = level;
   if (gainNode && audioContext) gainNode.gain.setTargetAtTime(level, audioContext.currentTime, .025);
 };
 
 function cleanup() {
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   if (metricsTimer) { clearInterval(metricsTimer); metricsTimer = null; }
-  if (peer) { peer.ontrack = null; peer.onicecandidate = null; peer.close(); peer = null; }
+  if (disconnectTimer) { clearTimeout(disconnectTimer); disconnectTimer = null; }
+  if (peer) { peer.ontrack = null; peer.onicecandidate = null; peer.onconnectionstatechange = null; peer.close(); peer = null; }
   if (socket) { socket.onclose = null; socket.close(); socket = null; }
   if (mediaSource) { mediaSource.disconnect(); mediaSource = null; }
   if (gainNode) { gainNode.disconnect(); gainNode = null; }
   if (bassFilter) { bassFilter.disconnect(); bassFilter = null; }
   if (limiter) { limiter.disconnect(); limiter = null; }
   receiver = null;
+  // Discard the element so the next connection starts with a fresh media-session sink.
   if (audio) { audio.pause(); audio.srcObject = null; audio = null; }
+  elementOnly = false;
   playbackStream = null;
-  driftIntegral = 0;
-  driftCorrection = 1;
   visualizer.classList.remove('live');
 }
 
@@ -70,15 +84,35 @@ function scheduleReconnect() {
   if (reconnectTimer || !token) return;
   const delay = Math.min(15000, 1000 * 2 ** attempts++);
   setState(`Reconnecting in ${Math.ceil(delay / 1000)}s…`);
-  reconnectTimer = setTimeout(() => { reconnectTimer = null; open(); }, delay);
+  reconnectTimer = setTimeout(() => { reconnectTimer = null; cleanup(); open(); }, delay);
+}
+
+// A transient `disconnected` can recover on its own; only act if it is still down.
+function checkDisconnected() {
+  if (disconnectTimer) return;
+  disconnectTimer = setTimeout(() => {
+    disconnectTimer = null;
+    if (peer?.connectionState === 'disconnected') scheduleReconnect();
+  }, 2000);
+}
+
+function onPeerState() {
+  const connectionState = peer?.connectionState;
+  if (connectionState === 'failed' || connectionState === 'closed') {
+    if (disconnectTimer) { clearTimeout(disconnectTimer); disconnectTimer = null; }
+    scheduleReconnect();
+  } else if (connectionState === 'disconnected') {
+    checkDisconnected();
+  }
 }
 
 async function updateMetrics() {
+  if (!token) return;
   try {
-    const response = await fetch('/api/status', { cache: 'no-store' });
+    const response = await fetch('/api/status', { cache: 'no-store', headers: { authorization: `Bearer ${token}` } });
+    if (response.status === 401) { forgetToken(); return; }
     if (!response.ok) return;
     const data = await response.json();
-    pairingUrl = data.pairing_url || pairingUrl;
     document.querySelector('#capture-status').textContent = data.capture ? `${data.format.sample_rate / 1000} kHz stereo` : 'Unavailable';
     document.querySelector('#client-count').textContent = `${data.clients} · ${(data.devices || []).map((device) => device.name).join(', ') || 'none'}`;
     document.querySelector('#bitrate').textContent = `${Math.round((data.pipeline?.encoded_bytes || 0) * 8 / Math.max(1, data.pipeline?.uptime_seconds || 1) / 1000)} kbps`;
@@ -88,24 +122,9 @@ async function updateMetrics() {
     if (peer) {
       const reports = await peer.getStats();
       const inbound = [...reports.values()].find((report) => report.type === 'inbound-rtp' && report.kind === 'audio');
-      if (inbound && receiver) {
-        const jitterMs = (inbound.jitter || 0) * 1000;
-        const reportedDelayMs = inbound.jitterBufferEmittedCount > 0
-          ? (inbound.jitterBufferDelay || 0) * 1000 / inbound.jitterBufferEmittedCount
-          : 0;
-        const targetMs = Math.min(120, Math.max(20, 25 + jitterMs * 2));
-        if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = targetMs;
-        if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = targetMs / 1000;
-        if (reportedDelayMs > 0) {
-          const errorMs = Math.max(-30, Math.min(30, reportedDelayMs - targetMs));
-          driftIntegral = Math.max(-100, Math.min(100, driftIntegral + errorMs * 0.02));
-          const proportional = errorMs * 0.000015;
-          driftCorrection = Math.max(0.999, Math.min(1.001, 1 + proportional + driftIntegral * 0.000001));
-          if (audio) audio.playbackRate = driftCorrection;
-        }
-        lastJitter = jitterMs;
-      }
-      document.querySelector('#network-stats').textContent = inbound ? `${inbound.packetsLost || 0} lost · ${Math.round(inbound.jitter * 1000 || 0)} ms · adaptive` : 'Connected';
+      if (receiver && JITTER_TARGETS[data.mode]) applyJitterTarget(data.mode);
+      const jitterMs = Math.round((inbound?.jitter || 0) * 1000);
+      document.querySelector('#network-stats').textContent = inbound ? `${inbound.packetsLost || 0} lost · ${jitterMs} ms` : 'Connected';
       const delayMs = inbound?.jitterBufferEmittedCount > 0 ? (inbound.jitterBufferDelay || 0) * 1000 / inbound.jitterBufferEmittedCount : 0;
       document.querySelector('#playout-delay').textContent = delayMs ? `${delayMs.toFixed(1)} ms` : '—';
     }
@@ -115,28 +134,41 @@ async function updateMetrics() {
 
 async function prepareAudio(stream) {
   playbackStream = stream;
-  audio = audio || new Audio();
-  audio.autoplay = true;
-  audio.playsInline = true;
-  audio.muted = false;
-  audio.volume = 0;
+  audioContext ??= new (window.AudioContext || window.webkitAudioContext)();
+  if (audioContext.state === 'suspended') await audioContext.resume().catch(() => {});
+  if (!audio) {
+    audio = new Audio();
+    audio.autoplay = true;
+    audio.playsInline = true;
+  }
+  // The element is only a media-session sink on iOS; it never reaches the graph.
+  audio.muted = true;
+  audio.volume = 1;
   audio.srcObject = stream;
-  if (!mediaSource) mediaSource = audioContext.createMediaStreamSource(stream);
-  if (!bassFilter) {
-    bassFilter = audioContext.createBiquadFilter();
-    bassFilter.type = 'lowshelf';
-    bassFilter.frequency.value = 180;
+  if (!elementOnly && !mediaSource) {
+    try {
+      mediaSource = audioContext.createMediaStreamSource(stream);
+    } catch (error) {
+      console.warn('AudioBridge: Web Audio source unavailable, using element playback.', error);
+      elementOnly = true;
+      mediaSource = null;
+      audio.muted = false;
+      audio.volume = Number(volume.value);
+    }
+    if (mediaSource) {
+      bassFilter = audioContext.createBiquadFilter();
+      bassFilter.type = 'lowshelf';
+      bassFilter.frequency.value = 180;
+      limiter = audioContext.createDynamicsCompressor();
+      limiter.threshold.value = -3;
+      limiter.knee.value = 6;
+      limiter.ratio.value = 4;
+      limiter.attack.value = 0.003;
+      limiter.release.value = 0.12;
+      if (!gainNode) gainNode = audioContext.createGain();
+      mediaSource.connect(bassFilter).connect(limiter).connect(gainNode).connect(audioContext.destination);
+    }
   }
-  if (!limiter) {
-    limiter = audioContext.createDynamicsCompressor();
-    limiter.threshold.value = -3;
-    limiter.knee.value = 6;
-    limiter.ratio.value = 4;
-    limiter.attack.value = 0.003;
-    limiter.release.value = 0.12;
-  }
-  if (!gainNode) gainNode = audioContext.createGain();
-  mediaSource.connect(bassFilter).connect(limiter).connect(gainNode).connect(audioContext.destination);
   setVolume(volume.value);
   await audio.play().catch(() => { hint.textContent = 'Tap Connect again to allow audio playback.'; });
   updateMediaSession();
@@ -144,12 +176,14 @@ async function prepareAudio(stream) {
 
 async function primePlayback() {
   audioContext ??= new (window.AudioContext || window.webkitAudioContext)();
-  if (audioContext.state === 'suspended') await audioContext.resume();
-  audio = audio || new Audio();
-  audio.playsInline = true;
-  audio.autoplay = true;
-  audio.muted = false;
-  audio.volume = 0;
+  if (audioContext.state === 'suspended') await audioContext.resume().catch(() => {});
+  if (!audio) {
+    audio = new Audio();
+    audio.playsInline = true;
+    audio.autoplay = true;
+    audio.muted = true;
+    audio.volume = 1;
+  }
   if (!gainNode) {
     gainNode = audioContext.createGain();
     gainNode.gain.value = Number(volume.value);
@@ -160,25 +194,26 @@ async function primePlayback() {
 function updateMediaSession() {
   if (!('mediaSession' in navigator)) return;
   navigator.mediaSession.metadata = new MediaMetadata({ title: 'AudioBridge', artist: 'Local audio receiver', album: 'AudioBridge' });
-  for (const [action, handler] of [['play', () => audio?.play()], ['pause', () => audio?.pause()]]) {
+  // The element is muted, so the context is what actually starts and stops the graph.
+  const play = () => { audioContext?.resume().catch(() => {}); audio?.play().catch(() => {}); };
+  const pause = () => { audio?.pause(); audioContext?.suspend().catch(() => {}); };
+  for (const [action, handler] of [['play', play], ['pause', pause]]) {
     try { navigator.mediaSession.setActionHandler(action, handler); } catch { /* action is optional on some browsers */ }
   }
 }
 
 async function negotiate(message) {
   if (message.type === 'hello') {
-    setPreset(message.mode || 'Music');
+    setPreset(message.mode || 'Balanced');
     await primePlayback();
     peer = new RTCPeerConnection({ iceServers: [] });
     const transceiver = peer.addTransceiver('audio', { direction: 'recvonly' });
     receiver = transceiver.receiver;
-    const jitterTarget = message.mode === 'Low' ? 20 : message.mode === 'Music' ? 60 : 40;
-    if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = jitterTarget;
-    if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = jitterTarget / 1000;
+    applyJitterTarget(message.mode || 'Balanced');
     send({ type: 'device', name: localStorage.getItem('audiobridge-device-name') || `${navigator.platform || 'Browser'} receiver` });
     peer.onicecandidate = (event) => { if (event.candidate) send({ type: 'ice', candidate: event.candidate.toJSON() }); };
     peer.ontrack = (event) => { void prepareAudio(event.streams[0]); attempts = 0; setState('Connected', true); connectText.textContent = 'Disconnect'; };
-    peer.onconnectionstatechange = () => { if (['failed', 'disconnected', 'closed'].includes(peer.connectionState)) scheduleReconnect(); };
+    peer.onconnectionstatechange = onPeerState;
     const offer = await peer.createOffer();
     await peer.setLocalDescription(offer);
     send({ type: 'offer', sdp: offer.sdp || '' });
@@ -192,16 +227,22 @@ async function negotiate(message) {
 function open() {
   if (!token) {
     setState('Pairing needed');
-    hint.textContent = 'Open the full pairing URL from the bridge log, including ?token=…';
+    hint.textContent = 'Open the pairing link from the bridge log, including its token.';
     return;
   }
-  cleanup();
   setState('Connecting…');
   socket = new WebSocket(wsUrl());
   socket.onopen = () => { hint.textContent = 'Audio is streamed directly over your local network.'; metricsTimer = setInterval(updateMetrics, 2000); };
   socket.onmessage = (event) => { try { void negotiate(JSON.parse(event.data)); } catch { setState('Invalid bridge response'); } };
   socket.onerror = () => setState('Connection error');
-  socket.onclose = () => { if (connectText.textContent !== 'Connect') scheduleReconnect(); else setState('Disconnected'); };
+  socket.onclose = async () => {
+    if (connectText.textContent === 'Connect') { setState('Disconnected'); return; }
+    if (token) {
+      await updateMetrics();
+      if (!token) return;
+    }
+    scheduleReconnect();
+  };
 }
 
 function showView(viewId) {
@@ -209,21 +250,33 @@ function showView(viewId) {
   document.querySelectorAll('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.view === viewId));
 }
 
+function forgetToken() {
+  token = null;
+  localStorage.removeItem('audiobridge-token');
+  if (new URLSearchParams(location.search).has('token')) history.replaceState({}, '', location.pathname + location.hash);
+  pairingUrl = location.href;
+  cleanup();
+  connect.disabled = true;
+  connectText.textContent = 'Connect';
+  setState('Pairing needed');
+  hint.textContent = 'This device is not paired. Open the pairing link from the bridge log.';
+}
+
 async function boot() {
+  if (!token) {
+    forgetToken();
+    return;
+  }
+  pairingUrl = `${location.origin}/?token=${encodeURIComponent(token)}`;
   try {
-    const response = await fetch('/api/status', { cache: 'no-store' });
+    const response = await fetch('/api/status', { cache: 'no-store', headers: { authorization: `Bearer ${token}` } });
+    if (response.status === 401) { forgetToken(); return; }
     if (!response.ok) throw new Error('status unavailable');
     const data = await response.json();
-    pairingUrl = data.pairing_url || location.href;
-    const advertisedToken = new URL(pairingUrl, location.href).searchParams.get('token');
-    if (!token && advertisedToken) {
-      token = advertisedToken;
-      localStorage.setItem('audiobridge-token', token);
-    }
     connect.disabled = false;
     setPreset(data.mode);
     setState(data.capture ? 'Ready' : 'Bridge online · capture unavailable');
-    hint.textContent = token ? 'This device is paired locally.' : 'Open the full pairing URL printed by the daemon, including its token.';
+    hint.textContent = 'This device is paired locally.';
     await updateMetrics();
   } catch {
     connect.disabled = false;
@@ -234,12 +287,31 @@ async function boot() {
 
 connect.onclick = async () => {
   if (socket?.readyState === WebSocket.OPEN || peer) { cleanup(); setState('Disconnected'); connectText.textContent = 'Connect'; return; }
+  cleanup();
   await primePlayback();
   open();
 };
 volume.oninput = () => { setVolume(volume.value); send({ type: 'volume', value: Number(volume.value) }); };
 bass.oninput = () => { if (bassFilter) bassFilter.gain.value = Number(bass.value); };
-presets.forEach((button) => button.addEventListener('click', async () => { setPreset(button.dataset.mode); await fetch('/api/settings', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: button.dataset.mode }) }); }));
+presets.forEach((button) => button.addEventListener('click', async () => {
+  const mode = button.dataset.mode;
+  const previous = presets.find((item) => item.classList.contains('selected'))?.dataset.mode || mode;
+  if (!token) { hint.textContent = 'Pair the bridge before changing modes.'; return; }
+  try {
+    const response = await fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ mode }),
+    });
+    if (response.status === 401) { forgetToken(); return; }
+    if (!response.ok) throw new Error('settings rejected');
+    setPreset(mode);
+    hint.textContent = `Mode set to ${mode}.`;
+  } catch {
+    setPreset(previous);
+    hint.textContent = 'Could not change mode. Check the bridge and retry.';
+  }
+}));
 document.querySelectorAll('.nav-item').forEach((item) => item.addEventListener('click', () => showView(item.dataset.view)));
 const deviceName = document.querySelector('#device-name');
 deviceName.value = localStorage.getItem('audiobridge-device-name') || '';
@@ -251,7 +323,8 @@ document.addEventListener('visibilitychange', async () => {
   if (document.visibilityState !== 'visible' || !audioContext) return;
   if (audioContext.state === 'suspended') await audioContext.resume();
   if (playbackStream && audio?.paused) await audio.play().catch(() => {});
-  if (peer?.connectionState === 'disconnected' || peer?.connectionState === 'failed') scheduleReconnect();
+  if (peer?.connectionState === 'failed') scheduleReconnect();
+  else if (peer?.connectionState === 'disconnected') checkDisconnected();
 });
 window.addEventListener('pageshow', async () => {
   if (audioContext?.state === 'suspended') await audioContext.resume();

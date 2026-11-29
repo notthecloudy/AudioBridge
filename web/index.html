@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <meta name="theme-color" content="#0d0e12">
+  <meta name="theme-color" content="#050505">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <link rel="apple-touch-icon" href="/icon.svg">
@@ -13,54 +13,104 @@
 </head>
 <body>
   <main class="app-shell">
-    <div class="ambient ambient-a" aria-hidden="true"></div>
-    <div class="ambient ambient-b" aria-hidden="true"></div>
     <header class="topbar">
-      <div class="brand"><span class="mark" aria-hidden="true">⌁</span><div><p class="eyebrow">LOCAL AUDIO</p><h1>AudioBridge</h1></div></div>
+      <div class="brand">
+        <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <h1>AudioBridge</h1>
+      </div>
       <div id="state" class="status-chip" role="status" aria-live="polite"><span class="dot"></span><span>Searching</span></div>
     </header>
 
     <section id="listen-view" class="view active" aria-labelledby="listen-title">
-      <div class="hero glass">
-        <div class="hero-copy"><p class="eyebrow">NOW LISTENING</p><h2 id="listen-title">Your sound,<br><em>everywhere.</em></h2><p id="hint" class="subtle">Open the pairing link printed by the bridge to connect.</p></div>
-        <div class="sound-orb" aria-hidden="true"><div class="orb-core"></div><span></span><span></span><span></span></div>
-        <div class="visualizer" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
-        <button id="connect" class="primary"><span class="button-icon">▶</span><span>Connect</span></button>
-      </div>
-      <section class="control-card glass" aria-labelledby="profile-title">
-        <div class="section-heading"><div><p class="eyebrow">TUNING</p><h3 id="profile-title">Audio profile</h3></div><span id="profile-badge" class="badge">—</span></div>
-        <div class="presets" role="group" aria-label="Audio profile">
-          <button class="preset" data-mode="Low" type="button"><span class="preset-icon">⌁</span><strong>Game</strong><small>10 ms</small></button>
-          <button class="preset" data-mode="Balanced" type="button"><span class="preset-icon">◒</span><strong>Balanced</strong><small>20 ms</small></button>
-          <button class="preset" data-mode="Music" type="button"><span class="preset-icon">♪</span><strong>Music</strong><small>256 kbps</small></button>
+      <div class="stage">
+        <div class="stage-head"><span class="micro">Receiver</span><span class="stage-rule" aria-hidden="true"></span></div>
+        <div class="visualizer" aria-hidden="true">
+          <i style="--h:24%"></i><i style="--h:42%"></i><i style="--h:64%"></i><i style="--h:34%"></i><i style="--h:82%"></i><i style="--h:50%"></i><i style="--h:94%"></i><i style="--h:58%"></i><i style="--h:74%"></i><i style="--h:38%"></i><i style="--h:66%"></i><i style="--h:46%"></i><i style="--h:26%"></i>
         </div>
-        <label class="volume-control" for="volume"><span><strong>Volume</strong><output id="volume-value">80%</output></span><input id="volume" type="range" min="0" max="1" step=".01" value=".8"></label>
+        <h2 id="listen-title">Local<br><span>audio.</span></h2>
+        <p id="hint" class="hint">Run audiobridge pair on the bridge, then open the link it prints.</p>
+        <button id="connect" class="primary" type="button"><span>Connect</span></button>
+      </div>
+
+      <section class="controls" aria-labelledby="profile-title">
+        <div class="section-head">
+          <h3 id="profile-title">Profile</h3>
+          <span id="profile-badge" class="badge" aria-live="polite">BALANCED</span>
+        </div>
+        <div class="presets" role="group" aria-label="Audio profile">
+          <button class="preset" data-mode="Low" type="button"><strong>Low</strong><small>10 ms</small></button>
+          <button class="preset selected" data-mode="Balanced" type="button"><strong>Balanced</strong><small>20 ms</small></button>
+          <button class="preset" data-mode="Music" type="button"><strong>Music</strong><small>256 kbps</small></button>
+        </div>
+        <label class="volume-control" for="volume">
+          <span class="volume-head"><strong>Volume</strong><output id="volume-value">100%</output></span>
+          <input id="volume" type="range" min="0" max="1" step=".01" value="1">
+        </label>
       </section>
     </section>
 
     <section id="health-view" class="view" aria-labelledby="health-title" hidden>
-      <div class="page-heading"><p class="eyebrow">LIVE TELEMETRY</p><h2 id="health-title">Bridge health</h2><p class="subtle">A quick look at the audio path and network quality.</p></div>
-      <div class="metrics-grid glass">
-        <div class="metric"><span>Capture</span><strong id="capture-status">Checking…</strong></div><div class="metric"><span>Devices</span><strong id="client-count">0</strong></div><div class="metric"><span>Bitrate</span><strong id="bitrate">—</strong></div><div class="metric"><span>Network</span><strong id="network-stats">—</strong></div><div class="metric"><span>Playout buffer</span><strong id="playout-delay">—</strong></div>
+      <div class="page-heading">
+        <p class="eyebrow">Telemetry</p>
+        <h2 id="health-title">Health</h2>
+        <p class="subtle">Live values from the bridge.</p>
       </div>
-      <div class="detail-card glass"><div><span>Packets</span><strong id="packet-stats">—</strong></div><div><span>Audio peak</span><strong id="audio-peak">—</strong></div><div><span>Uptime</span><strong id="uptime">—</strong></div></div>
+      <div class="panel">
+        <div class="stat-pair">
+          <div class="stat"><span>Bitrate</span><strong id="bitrate">—</strong></div>
+          <div class="stat"><span>Playout</span><strong id="playout-delay">—</strong></div>
+        </div>
+        <div class="rows">
+          <div class="row"><span>Capture</span><strong id="capture-status">Checking…</strong></div>
+          <div class="row"><span>Devices</span><strong id="client-count">0</strong></div>
+          <div class="row"><span>Network</span><strong id="network-stats">—</strong></div>
+          <div class="row"><span>Packets</span><strong id="packet-stats">—</strong></div>
+          <div class="row"><span>Peak</span><strong id="audio-peak">—</strong></div>
+          <div class="row"><span>Uptime</span><strong id="uptime">—</strong></div>
+        </div>
+      </div>
     </section>
 
     <section id="settings-view" class="view" aria-labelledby="settings-title" hidden>
-      <div class="page-heading"><p class="eyebrow">PERSONALIZE</p><h2 id="settings-title">Settings</h2><p class="subtle">Small preferences for this receiver.</p></div>
-      <div class="settings-list glass">
-        <label class="setting-row"><span><strong>Receiver name</strong><small>Shown to the bridge</small></span><input id="device-name" maxlength="48" placeholder="My phone"></label>
-        <button id="copy-link" class="setting-row action" type="button"><span><strong>Pairing link</strong><small>Copy this device's secure link</small></span><span class="chevron">›</span></button>
-        <label class="setting-row"><span><strong>Bass</strong><small>Local equalizer, receiver only</small></span><input id="bass" type="range" min="-12" max="12" step="1" value="0"></label>
-        <button id="install-app" class="setting-row action" type="button"><span><strong>Install app</strong><small>Add AudioBridge to your home screen</small></span><span class="chevron">›</span></button>
+      <div class="page-heading">
+        <p class="eyebrow">Preferences</p>
+        <h2 id="settings-title">Settings</h2>
+        <p class="subtle">Stored on this device.</p>
       </div>
-      <p id="settings-note" class="subtle note">Audio stays on your local network.</p>
+      <div class="panel">
+        <label class="setting-row">
+          <span class="setting-copy"><strong>Receiver name</strong><small>Shown to the bridge</small></span>
+          <input id="device-name" class="text-input" maxlength="48" placeholder="My phone" autocomplete="off" spellcheck="false">
+        </label>
+        <button id="copy-link" class="setting-row" type="button">
+          <span class="setting-copy"><strong>Pairing link</strong><small>Copy this device's link</small></span>
+          <span class="row-action">Copy</span>
+        </button>
+        <label class="setting-row setting-stack">
+          <span class="setting-copy"><strong>Bass</strong><small>Local tone control</small></span>
+          <input id="bass" type="range" min="-12" max="12" step="1" value="0">
+        </label>
+        <button id="install-app" class="setting-row" type="button">
+          <span class="setting-copy"><strong>Install app</strong><small>Add to your home screen</small></span>
+          <span class="row-action">Add</span>
+        </button>
+      </div>
+      <p id="settings-note" class="note" role="status">Audio stays on your local network.</p>
     </section>
 
     <nav class="bottom-nav" aria-label="Main navigation">
-      <button class="nav-item active" data-view="listen-view" type="button"><span>◉</span><small>Listen</small></button>
-      <button class="nav-item" data-view="health-view" type="button"><span>⌁</span><small>Health</small></button>
-      <button class="nav-item" data-view="settings-view" type="button"><span>⚙</span><small>Settings</small></button>
+      <button class="nav-item active" data-view="listen-view" type="button">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 12V8M8 15V5M12 13V7M16 14V6"/></svg>
+        <small>Listen</small>
+      </button>
+      <button class="nav-item" data-view="health-view" type="button">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 10h4l2-5 3 10 2-5h5"/></svg>
+        <small>Health</small>
+      </button>
+      <button class="nav-item" data-view="settings-view" type="button">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h4M11 6h6M3 14h6M13 14h4"/><circle cx="9" cy="6" r="2"/><circle cx="11" cy="14" r="2"/></svg>
+        <small>Settings</small>
+      </button>
     </nav>
   </main>
   <script src="/app.js" type="module"></script>

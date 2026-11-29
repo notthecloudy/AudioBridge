@@ -1,3 +1,4 @@
+mod auth;
 mod capture;
 mod config;
 mod diagnostics;
@@ -5,6 +6,7 @@ mod mdns;
 mod metrics;
 mod pairing;
 mod pump;
+mod rate_limit;
 mod sources;
 mod token;
 mod transport;
@@ -14,21 +16,23 @@ use audiobridge_core::{AudioFormat, LatencyMode};
 use axum::{
     Json, Router,
     extract::{
-        Query, State,
+        ConnectInfo, Query, Request, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::StatusCode,
-    response::{Html, IntoResponse},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    net::{SocketAddr, UdpSocket},
+    net::{IpAddr, SocketAddr, UdpSocket},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 use tokio::sync::{RwLock, broadcast};
 use tracing::info;
@@ -36,8 +40,10 @@ use transport::AudioTrack;
 
 #[derive(Clone)]
 struct AppState {
-    token: Arc<String>,
-    mode: Arc<RwLock<LatencyMode>>,
+    token: String,
+    bind: IpAddr,
+    port: u16,
+    mode: Arc<std::sync::RwLock<LatencyMode>>,
     clients: Arc<AtomicU64>,
     next_client_id: Arc<AtomicU64>,
     client_names: Arc<RwLock<HashMap<u64, String>>>,
@@ -46,6 +52,7 @@ struct AppState {
     capture: Arc<Option<Arc<capture::CaptureEngine>>>,
     volume: Arc<RwLock<f32>>,
     metrics: Arc<metrics::PipelineMetrics>,
+    rate_limiter: Arc<rate_limit::RateLimiter>,
     _mdns: Option<Arc<mdns_sd::ServiceDaemon>>,
     secure: bool,
 }
@@ -60,7 +67,6 @@ struct Status {
     volume: f32,
     format: AudioFormat,
     mode: LatencyMode,
-    pairing_url: String,
     devices: Vec<DeviceStatus>,
 }
 #[derive(Serialize)]
@@ -76,19 +82,27 @@ struct Settings {
 #[tokio::main]
 async fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    tracing_subscriber::fmt().with_env_filter("info").init();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
     let config = config::Config::from_args()?;
     let pair_command = std::env::args().nth(1).as_deref() == Some("pair");
-    let token = token::from_args()?;
+    let token::TokenSource { token, persistent } = token::from_args()?;
     if pair_command {
-        let host = lan_host().unwrap_or_else(|| config.bind.to_string());
+        let host = display_host(config.bind);
         let scheme = if config.tls_cert.is_some() {
             "https"
         } else {
             "http"
         };
         println!("{scheme}://{}:{}/?token={token}", host, config.port);
-        println!("Pairing page: {scheme}://{}:{}/pair", host, config.port);
+        println!(
+            "Pairing page: {scheme}://{}:{}/pair?token={token}",
+            host, config.port
+        );
         return Ok(());
     }
     let (events, _) = broadcast::channel(32);
@@ -113,8 +127,10 @@ async fn main() -> Result<()> {
         tracing::warn!("system audio capture is unavailable; signaling remains available");
     }
     let state = AppState {
-        token: Arc::new(token),
-        mode: Arc::new(RwLock::new(config.mode)),
+        token,
+        bind: config.bind,
+        port: config.port,
+        mode: Arc::new(std::sync::RwLock::new(config.mode)),
         clients: Arc::new(AtomicU64::new(0)),
         next_client_id: Arc::new(AtomicU64::new(0)),
         client_names: Arc::new(RwLock::new(HashMap::new())),
@@ -123,6 +139,7 @@ async fn main() -> Result<()> {
         capture: Arc::new(capture),
         volume: Arc::new(RwLock::new(1.0)),
         metrics: Arc::new(metrics::PipelineMetrics::new()),
+        rate_limiter: Arc::new(rate_limit::RateLimiter::new()),
         _mdns: mdns,
         secure: config.tls_cert.is_some(),
     };
@@ -134,15 +151,16 @@ async fn main() -> Result<()> {
             Arc::clone(&state.metrics),
         );
     }
-    let app = Router::new()
+    let public = Router::new()
         .route("/", get(index))
-        .route("/pair", get(pair))
-        .route("/pair.svg", get(pair_qr))
         .route("/styles.css", get(styles))
         .route("/app.js", get(app_script))
         .route("/manifest.webmanifest", get(manifest))
         .route("/icon.svg", get(icon))
-        .route("/sw.js", get(service_worker))
+        .route("/sw.js", get(service_worker));
+    let protected = Router::new()
+        .route("/pair", get(pair))
+        .route("/pair.svg", get(pair_qr))
         .route("/api/status", get(status))
         .route("/api/metrics", get(metrics))
         .route("/api/diagnostics/tone.wav", get(tone))
@@ -150,27 +168,106 @@ async fn main() -> Result<()> {
         .route("/api/settings", post(settings))
         .route("/api/volume", post(volume))
         .route("/ws", get(ws))
-        .with_state(state.clone());
+        .layer(middleware::from_fn_with_state(state.clone(), require_auth));
+    let app = public.merge(protected).with_state(state.clone());
     let addr = SocketAddr::from((config.bind, config.port));
-    let access_host = lan_host().unwrap_or_else(|| config.bind.to_string());
+    let access_host = display_host(config.bind);
     let secure = config.tls_cert.is_some();
     info!(
-        "AudioBridge listening on {}://{}:{}/?token={}",
+        "AudioBridge listening on {}://{}:{}/",
         if secure { "https" } else { "http" },
         access_host,
-        config.port,
-        state.token
+        config.port
     );
+    if persistent {
+        info!(
+            "Run `audiobridge pair` or read the token file to open the authenticated pairing page"
+        );
+    } else {
+        info!("Ephemeral token in use; restart with --static-token to pair.");
+    }
     if let (Some(cert), Some(key)) = (config.tls_cert, config.tls_key) {
         let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
         axum_server::bind_rustls(addr, tls)
-            .serve(app.into_make_service())
+            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
             .await?;
     } else {
         let listener = tokio::net::TcpListener::bind(addr).await?;
-        axum::serve(listener, app).await?;
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await?;
     }
     Ok(())
+}
+
+/// Rejects unauthenticated requests before they reach a handler and throttles
+/// repeated failures per peer address.
+async fn require_auth(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    // `Option<ConnectInfo<_>>` is not a valid axum extractor (ConnectInfo does
+    // not implement `OptionalFromRequestParts`), so read the extension that
+    // `into_make_service_with_connect_info` installs directly.
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip());
+    if let Some(peer) = peer
+        && let Some(remaining) = state.rate_limiter.blocked(peer)
+    {
+        return too_many_requests(remaining);
+    }
+    let query = Query::<HashMap<String, String>>::try_from_uri(request.uri())
+        .map(|query| query.0)
+        .unwrap_or_default();
+    if !auth::authorized(&state.token, &query, request.headers()) {
+        if let Some(peer) = peer
+            && let Some(remaining) = state.rate_limiter.record_failure(peer)
+        {
+            return too_many_requests(remaining);
+        }
+        return unauthorized();
+    }
+    if let Some(peer) = peer {
+        state.rate_limiter.clear(peer);
+    }
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn unauthorized() -> Response {
+    let mut response = StatusCode::UNAUTHORIZED.into_response();
+    add_auth_headers(&mut response);
+    response
+}
+
+fn too_many_requests(remaining: Duration) -> Response {
+    let seconds = remaining.as_secs().max(1);
+    let mut response = StatusCode::TOO_MANY_REQUESTS.into_response();
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        HeaderValue::from_str(&seconds.to_string())
+            .unwrap_or_else(|_| HeaderValue::from_static("60")),
+    );
+    add_auth_headers(&mut response);
+    response
+}
+
+fn add_auth_headers(response: &mut Response) {
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+}
+
+fn display_host(bind: IpAddr) -> String {
+    if bind.is_loopback() {
+        bind.to_string()
+    } else {
+        lan_host().unwrap_or_else(|| bind.to_string())
+    }
 }
 
 fn lan_host() -> Option<String> {
@@ -179,34 +276,85 @@ fn lan_host() -> Option<String> {
     Some(socket.local_addr().ok()?.ip().to_string())
 }
 
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 255
+        && host.bytes().any(|byte| byte.is_ascii_alphanumeric())
+        && host.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':' | b'[' | b']')
+        })
+}
+
+fn host_name(host: &str) -> &str {
+    if let Some(rest) = host.strip_prefix('[')
+        && let Some((name, _)) = rest.split_once(']')
+    {
+        return name;
+    }
+    match host.rsplit_once(':') {
+        Some((name, port))
+            if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            name
+        }
+        _ => host,
+    }
+}
+
+/// Host header for pairing links. Untrusted input is rejected, and loopback
+/// hosts are replaced with the LAN address when the daemon listens on a
+/// non-loopback interface so a phone can reach the link.
+fn pairing_host(state: &AppState, headers: &HeaderMap) -> String {
+    let fallback = || format!("{}:{}", display_host(state.bind), state.port);
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if !valid_host(host) {
+        return fallback();
+    }
+    if !state.bind.is_loopback() {
+        let name = host_name(host);
+        if name.eq_ignore_ascii_case("localhost")
+            || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        {
+            return fallback();
+        }
+    }
+    host.to_owned()
+}
+
+fn pairing_url(state: &AppState, headers: &HeaderMap) -> String {
+    format!(
+        "{}://{}/?token={}",
+        if state.secure { "https" } else { "http" },
+        pairing_host(state, headers),
+        state.token
+    )
+}
+
+fn read_mode(mode: &std::sync::RwLock<LatencyMode>) -> LatencyMode {
+    *mode.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write_mode(mode: &std::sync::RwLock<LatencyMode>, selected: LatencyMode) {
+    *mode
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = selected;
+}
+
 async fn index() -> Html<&'static str> {
     Html(include_str!("../../../web/index.html"))
 }
-async fn pair(State(s): State<AppState>, headers: axum::http::HeaderMap) -> impl IntoResponse {
-    let host = headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost:8765");
-    match pairing::page(&format!(
-        "{}://{host}/?token={}",
-        if s.secure { "https" } else { "http" },
-        s.token
-    )) {
+async fn pair(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    match pairing::page(&pairing_url(&s, &headers)) {
         Ok(page) => Html(page).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     }
 }
 
-async fn pair_qr(State(s): State<AppState>, headers: axum::http::HeaderMap) -> impl IntoResponse {
-    let host = headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost:8765");
-    match pairing::qr_svg(&format!(
-        "{}://{host}/?token={}",
-        if s.secure { "https" } else { "http" },
-        s.token
-    )) {
+async fn pair_qr(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    match pairing::qr_svg(&pairing_url(&s, &headers)) {
         Ok(svg) => ([("content-type", "image/svg+xml; charset=utf-8")], svg).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     }
@@ -247,36 +395,35 @@ async fn service_worker() -> impl IntoResponse {
     )
         .into_response()
 }
-async fn status(State(s): State<AppState>, headers: axum::http::HeaderMap) -> impl IntoResponse {
-    let host = headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost:8765");
-    let format = s
+async fn status(State(s): State<AppState>) -> impl IntoResponse {
+    let mode = read_mode(&s.mode);
+    let mut format = s
         .capture
         .as_ref()
         .as_ref()
         .map(|capture| AudioFormat {
             sample_rate: capture.sample_rate(),
             channels: capture.channels(),
-            frame_ms: 10,
+            ..Default::default()
         })
         .unwrap_or_default();
+    format.frame_ms = mode.frame_ms();
+    let capture_stats = s.capture.as_ref().as_ref().map(|capture| capture.stats());
+    // A PipeWire graph that negotiated a non-48 kHz/stereo format is not
+    // producing usable audio even though the engine exists.
+    let capture_ready = capture_stats
+        .as_ref()
+        .is_some_and(|stats| stats.format_valid);
     Json(Status {
         running: true,
         paired: s.clients.load(Ordering::Relaxed) > 0,
         clients: s.clients.load(Ordering::Relaxed),
-        capture: s.capture.is_some(),
-        capture_stats: s.capture.as_ref().as_ref().map(|capture| capture.stats()),
+        capture: capture_ready,
+        capture_stats,
         pipeline: s.metrics.snapshot(),
         volume: *s.volume.read().await,
         format,
-        mode: *s.mode.read().await,
-        pairing_url: format!(
-            "{}://{host}/?token={}",
-            if s.secure { "https" } else { "http" },
-            s.token
-        ),
+        mode,
         devices: s
             .client_names
             .read()
@@ -288,37 +435,28 @@ async fn status(State(s): State<AppState>, headers: axum::http::HeaderMap) -> im
             })
             .collect(),
     })
+    .into_response()
 }
 
-async fn metrics(State(s): State<AppState>) -> Json<metrics::MetricsSnapshot> {
-    Json(s.metrics.snapshot())
+async fn metrics(State(s): State<AppState>) -> impl IntoResponse {
+    Json(s.metrics.snapshot()).into_response()
 }
 
-async fn source_list(
-    State(s): State<AppState>,
-    Query(query): Query<HashMap<String, String>>,
-) -> impl IntoResponse {
-    if query.get("token").map(String::as_str) != Some(s.token.as_str()) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn source_list() -> impl IntoResponse {
     match sources::list() {
         Ok(sources) => Json(sources).into_response(),
         Err(error) => (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response(),
     }
 }
 
-async fn tone(
-    State(s): State<AppState>,
-    Query(query): Query<HashMap<String, String>>,
-) -> impl IntoResponse {
-    if query.get("token").map(String::as_str) != Some(s.token.as_str()) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn tone(query: Query<HashMap<String, String>>) -> impl IntoResponse {
     let frequency = query
+        .0
         .get("frequency")
         .and_then(|value| value.parse().ok())
         .unwrap_or(440.0);
     let duration = query
+        .0
         .get("duration_ms")
         .and_then(|value| value.parse().ok())
         .unwrap_or(1000);
@@ -347,21 +485,14 @@ async fn volume(State(s): State<AppState>, Json(body): Json<Volume>) -> impl Int
 }
 async fn settings(State(s): State<AppState>, Json(body): Json<Settings>) -> impl IntoResponse {
     if let Some(mode) = body.mode {
-        *s.mode.write().await = mode;
+        write_mode(&s.mode, mode);
         let _ = s
             .events
             .send(serde_json::json!({"type":"settings","mode":mode}).to_string());
     }
     StatusCode::NO_CONTENT
 }
-async fn ws(
-    upgrade: WebSocketUpgrade,
-    State(s): State<AppState>,
-    Query(q): Query<HashMap<String, String>>,
-) -> impl IntoResponse {
-    if q.get("token").map(String::as_str) != Some(s.token.as_str()) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn ws(upgrade: WebSocketUpgrade, State(s): State<AppState>) -> impl IntoResponse {
     upgrade
         .on_upgrade(move |socket| socket_task(socket, s))
         .into_response()
@@ -376,8 +507,8 @@ async fn socket_task(mut socket: WebSocket, s: AppState) {
     let mut events = s.events.subscribe();
     let (client_events, _) = broadcast::channel(16);
     let mut client_events_rx = client_events.subscribe();
-    let hello_mode = *s.mode.read().await;
-    let _ = socket.send(Message::Text(serde_json::json!({"type":"hello","protocol":1,"format":AudioFormat::default(),"ptime":hello_mode.frame_ms(),"mode":hello_mode}).to_string().into())).await;
+    let hello_mode = read_mode(&s.mode);
+    let _ = socket.send(Message::Text(serde_json::json!({"type":"hello","protocol":1,"format":AudioFormat { frame_ms: hello_mode.frame_ms(), ..Default::default() },"ptime":hello_mode.frame_ms(),"mode":hello_mode}).to_string().into())).await;
     let mut peer = None;
     loop {
         tokio::select! {
@@ -480,4 +611,35 @@ async fn negotiate(
         .events
         .send(serde_json::json!({"type":"state","state":"connected"}).to_string());
     Ok((peer, answer, track))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{host_name, valid_host};
+
+    #[test]
+    fn host_validation_allows_dns_ipv4_and_ipv6_literals() {
+        assert!(valid_host("bridge.local:8765"));
+        assert!(valid_host("192.168.1.5:8765"));
+        assert!(valid_host("[::1]:8765"));
+    }
+
+    #[test]
+    fn host_validation_rejects_markup_paths_and_long_values() {
+        assert!(!valid_host(""));
+        assert!(!valid_host(":"));
+        assert!(!valid_host("."));
+        assert!(!valid_host("[]"));
+        assert!(!valid_host("evil<script>"));
+        assert!(!valid_host("bridge.local/path"));
+        assert!(!valid_host(&"a".repeat(256)));
+    }
+
+    #[test]
+    fn host_name_strips_ports() {
+        assert_eq!(host_name("bridge.local:8765"), "bridge.local");
+        assert_eq!(host_name("127.0.0.1:8765"), "127.0.0.1");
+        assert_eq!(host_name("[::1]:8765"), "::1");
+        assert_eq!(host_name("localhost"), "localhost");
+    }
 }

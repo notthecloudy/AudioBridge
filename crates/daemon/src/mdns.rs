@@ -15,7 +15,7 @@ pub fn advertise(bind: IpAddr, port: u16) -> Result<ServiceDaemon> {
         "audiobridge.local.",
         address,
         port,
-        &[("path", "/pair"), ("version", "1")][..],
+        &[("path", "/"), ("version", "1")][..],
     )?;
     daemon
         .register(info)

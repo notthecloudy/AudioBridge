@@ -1,7 +1,7 @@
 # Copy to ~/.config/audiobridge/config.toml
 bind = "0.0.0.0"
 port = 8765
-mode = "music"
+mode = "balanced"
 # PipeWire node ID from `wpctl status`; omit to capture the default sink monitor.
 # source_node = 123
 mdns = true

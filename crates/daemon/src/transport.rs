@@ -11,13 +11,18 @@ use webrtc::{
         RTCPeerConnection, configuration::RTCConfiguration,
         sdp::session_description::RTCSessionDescription,
     },
-    rtp_transceiver::rtp_codec::RTCRtpCodecCapability,
+    rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
     track::track_local::track_local_static_sample::TrackLocalStaticSample,
 };
 
 pub type AudioTrack = Arc<TrackLocalStaticSample>;
 
-const OPUS_COMPLEXITY: i32 = 10;
+const OPUS_COMPLEXITY_LOW: i32 = 8;
+const OPUS_COMPLEXITY_DEFAULT: i32 = 10;
+const OPUS_PAYLOAD_TYPE: u8 = 111;
+/// Stereo is declared in the fmtp so the browser decodes both channels. The
+/// Opus TOC also carries the channel count, but browsers rely on this line.
+const OPUS_FMTP: &str = "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1";
 
 pub fn new_opus_for(mode: audiobridge_core::LatencyMode) -> Result<Encoder> {
     let mut encoder = Encoder::new(48_000, Channels::Stereo, Application::Audio)
@@ -25,8 +30,13 @@ pub fn new_opus_for(mode: audiobridge_core::LatencyMode) -> Result<Encoder> {
     encoder
         .set_bitrate(opus::Bitrate::Bits(mode.bitrate()))
         .context("set Opus bitrate")?;
+    let complexity = if matches!(mode, audiobridge_core::LatencyMode::Low) {
+        OPUS_COMPLEXITY_LOW
+    } else {
+        OPUS_COMPLEXITY_DEFAULT
+    };
     encoder
-        .set_complexity(OPUS_COMPLEXITY)
+        .set_complexity(complexity)
         .context("set Opus complexity")?;
     encoder
         .set_signal(if matches!(mode, audiobridge_core::LatencyMode::Music) {
@@ -52,6 +62,11 @@ pub fn encode_frame(encoder: &mut Encoder, pcm: &[f32], output: &mut [u8]) -> Re
 
 pub async fn create_peer() -> Result<Arc<RTCPeerConnection>> {
     let mut media = MediaEngine::default();
+    // Register stereo Opus first so `register_default_codecs` cannot replace
+    // the fmtp with its mono default (same mime type and payload type).
+    media
+        .register_codec(opus_codec(OPUS_PAYLOAD_TYPE), RTPCodecType::Audio)
+        .context("register stereo Opus codec")?;
     media
         .register_default_codecs()
         .context("register WebRTC codecs")?;
@@ -63,13 +78,27 @@ pub async fn create_peer() -> Result<Arc<RTCPeerConnection>> {
     ))
 }
 
+fn opus_codec(payload_type: u8) -> RTCRtpCodecParameters {
+    RTCRtpCodecParameters {
+        capability: RTCRtpCodecCapability {
+            mime_type: MIME_TYPE_OPUS.to_owned(),
+            clock_rate: 48_000,
+            channels: 2,
+            sdp_fmtp_line: OPUS_FMTP.to_owned(),
+            rtcp_feedback: vec![],
+        },
+        payload_type,
+        ..Default::default()
+    }
+}
+
 pub fn audio_track() -> AudioTrack {
     Arc::new(TrackLocalStaticSample::new(
         RTCRtpCodecCapability {
             mime_type: MIME_TYPE_OPUS.to_owned(),
             clock_rate: 48_000,
             channels: 2,
-            sdp_fmtp_line: String::new(),
+            sdp_fmtp_line: OPUS_FMTP.to_owned(),
             rtcp_feedback: vec![],
         },
         "audio".to_owned(),
@@ -83,6 +112,19 @@ pub async fn accept_offer(peer: &Arc<RTCPeerConnection>, offer: String) -> Resul
     )
     .await
     .context("set browser offer")?;
+    // The stereo fmtp in the answer comes from the local MediaEngine
+    // registration above; this call only prunes the transceiver's codec list
+    // to that local Opus entry (and guards unsupported codecs) instead of
+    // letting the remote's fmtp win. Payload type 0 is filled in from the
+    // negotiated remote codec.
+    for transceiver in peer.get_transceivers().await {
+        if transceiver.kind() == RTPCodecType::Audio {
+            transceiver
+                .set_codec_preferences(vec![opus_codec(0)])
+                .await
+                .context("prefer stereo Opus for the answer")?;
+        }
+    }
     let mut gather_complete = peer.gathering_complete_promise().await;
     let answer = peer
         .create_answer(None)
@@ -100,7 +142,12 @@ pub async fn accept_offer(peer: &Arc<RTCPeerConnection>, offer: String) -> Resul
         .ok_or_else(|| anyhow::anyhow!("WebRTC did not produce a local answer"))
 }
 
-pub fn encode_pcm(encoder: &mut Encoder, pcm: &[f32], frame_ms: u8) -> Result<Bytes> {
+pub fn encode_pcm_into(
+    encoder: &mut Encoder,
+    pcm: &[f32],
+    frame_ms: u8,
+    output: &mut [u8],
+) -> Result<usize> {
     let frame_samples = 48_000usize * frame_ms as usize / 1000 * 2;
     if pcm.len() != frame_samples {
         anyhow::bail!(
@@ -109,12 +156,13 @@ pub fn encode_pcm(encoder: &mut Encoder, pcm: &[f32], frame_ms: u8) -> Result<By
             frame_samples
         );
     }
-    let mut encoded = vec![0u8; 4000];
-    let size = encode_frame(encoder, pcm, &mut encoded)?;
-    Ok(Bytes::copy_from_slice(&encoded[..size]))
+    encode_frame(encoder, pcm, output)
 }
 
 pub async fn write_encoded(track: &AudioTrack, encoded: &Bytes, frame_ms: u8) -> Result<()> {
+    // webrtc-media 0.8 (used by webrtc 0.11) models `Sample.timestamp` as a
+    // wall-clock `SystemTime`, not a `Duration`, and `write_sample` ignores it
+    // when packetizing. RTP timestamps come from `duration` plus the packetizer.
     track
         .write_sample(&Sample {
             data: encoded.clone(),
@@ -177,6 +225,43 @@ mod tests {
             elapsed.as_secs_f64() * 1_000.0
         );
         assert!(encoded_bytes > 0);
+    }
+
+    /// A peer whose MediaEngine carries the library's default mono Opus fmtp,
+    /// standing in for a browser offer.
+    async fn mono_peer() -> Arc<RTCPeerConnection> {
+        let mut media = MediaEngine::default();
+        media
+            .register_default_codecs()
+            .expect("register default codecs");
+        let api = APIBuilder::new().with_media_engine(media).build();
+        Arc::new(
+            api.new_peer_connection(RTCConfiguration::default())
+                .await
+                .expect("create mono peer"),
+        )
+    }
+
+    #[tokio::test]
+    async fn answer_advertises_stereo_opus() {
+        // The offer carries the default mono fmtp; the answer must still
+        // declare stereo so the remote decodes both channels.
+        let offerer = mono_peer().await;
+        offerer
+            .add_track(audio_track())
+            .await
+            .expect("add audio track");
+        let offer = offerer.create_offer(None).await.expect("create offer");
+        let answerer = create_peer().await.expect("create answer peer");
+        let answer = accept_offer(&answerer, offer.sdp)
+            .await
+            .expect("accept offer");
+        assert!(
+            answer.contains(";stereo=1"),
+            "answer SDP lacks stereo: {answer}"
+        );
+        offerer.close().await.expect("close offerer");
+        answerer.close().await.expect("close answerer");
     }
 
     #[test]

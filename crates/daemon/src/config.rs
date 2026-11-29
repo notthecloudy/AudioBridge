@@ -30,7 +30,7 @@ impl Config {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.iter().any(|arg| arg == "--help" || arg == "-h") {
             println!(
-                "AudioBridge local audio receiver\n\nUsage: audiobridge [--config PATH] [--static-token] [--token-file PATH] [--bind IP] [--port PORT] [--mode low|balanced|music] [--source-node ID] [--mdns] [--tls-cert PATH --tls-key PATH]"
+                "AudioBridge local audio receiver\n\nUsage: audiobridge [--config PATH] [--static-token] [--ephemeral-token] [--token-file PATH] [--show-token] [--rotate-token] [--bind IP] [--port PORT] [--mode low|balanced|music] [--source-node ID] [--mdns] [--tls-cert PATH --tls-key PATH]"
             );
 
             std::process::exit(0);
@@ -50,7 +50,7 @@ impl Config {
         let mode = value(&args, "--mode")
             .or_else(|| std::env::var("AUDIOBRIDGE_MODE").ok())
             .or(file.mode)
-            .unwrap_or_else(|| "low".to_owned());
+            .unwrap_or_else(|| "balanced".to_owned());
         let mode = parse_mode(&mode)?;
         let source_node = value(&args, "--source-node")
             .or_else(|| std::env::var("AUDIOBRIDGE_SOURCE_NODE").ok())

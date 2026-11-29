@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/audiobridge --static-token --mode music
+ExecStart=%h/.local/bin/audiobridge --static-token --mode balanced
 Environment=AUDIOBRIDGE_STATIC_TOKEN=1
 Environment=AUDIOBRIDGE_TOKEN_FILE=%h/.config/audiobridge/token
 Restart=on-failure

@@ -10,21 +10,45 @@ use std::{
 use std::{io::Cursor, sync::mpsc, thread};
 use tokio::sync::Notify;
 
-const MAX_QUEUED_FRAMES: usize = 48_000;
+/// 150 ms of audio at 48 kHz, counted in per-channel frames. Bounding the
+/// queue keeps a stalled consumer from accumulating a second of backlog; the
+/// producer drops the oldest chunks when the budget is exceeded.
+const MAX_QUEUED_FRAMES: usize = 7_200;
 
-#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct CaptureStats {
     pub frames: u64,
     pub callbacks: u64,
     pub dropped_frames: u64,
+    /// Capture callbacks that could not take the queue lock in time.
+    pub queue_busy: u64,
     pub rms: f32,
     pub peak: f32,
+    /// False until the backend negotiates a usable format.
+    pub format_valid: bool,
+}
+
+impl Default for CaptureStats {
+    fn default() -> Self {
+        Self {
+            frames: 0,
+            callbacks: 0,
+            dropped_frames: 0,
+            queue_busy: 0,
+            rms: 0.0,
+            peak: 0.0,
+            format_valid: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct CapturedChunk {
     pub samples: Vec<f32>,
     pub frames: usize,
+    /// Capture-clock time of the first sample, in microseconds since the
+    /// backend started. This is the timestamp the pipeline carries forward.
+    pub timestamp_us: u64,
 }
 
 #[derive(Debug)]
@@ -141,6 +165,14 @@ impl CaptureEngine {
         }
         stats
     }
+    /// Publish the level meters from the pipeline thread. The realtime capture
+    /// callback never computes or stores RMS/peak.
+    pub fn update_levels(&self, rms: f32, peak: f32) {
+        if let Ok(mut stats) = self.stats.try_lock() {
+            stats.rms = rms;
+            stats.peak = peak;
+        }
+    }
     pub fn drain(&self) -> Vec<CapturedChunk> {
         let Ok(mut queue) = self.queue.lock() else {
             return Vec::new();
@@ -166,12 +198,16 @@ fn start_cpal(
     let sample_rate = config.sample_rate.0;
     let channels = config.channels;
     validate_realtime_format(sample_rate, channels)?;
+    if let Ok(mut stats) = stats.lock() {
+        stats.format_valid = true;
+    }
     let q = Arc::clone(&queue);
     let s = Arc::clone(&stats);
     let ready = Arc::clone(&data_ready);
     let err_stats = Arc::clone(&stats);
+    let started = std::time::Instant::now();
     let on_data = move |data: &[f32], _: &cpal::InputCallbackInfo| {
-        record_chunk(&q, &s, &ready, data);
+        record_chunk(&q, &s, &ready, data, started);
     };
     let on_error = move |error| {
         if let Ok(mut stats) = err_stats.lock() {
@@ -199,39 +235,40 @@ fn record_chunk(
     stats: &Arc<Mutex<CaptureStats>>,
     data_ready: &Arc<Notify>,
     data: &[f32],
+    started: std::time::Instant,
 ) {
     let channels = DEFAULT_CHANNELS as usize;
     let frames = data.len() / channels;
-    let rms = if data.is_empty() {
-        0.0
-    } else {
-        (data.iter().map(|x| x * x).sum::<f32>() / data.len() as f32).sqrt()
-    };
-    let peak = data.iter().map(|x| x.abs()).fold(0.0, f32::max);
+    let timestamp_us = started.elapsed().as_micros() as u64;
     if let Ok(mut stats) = stats.try_lock() {
         stats.frames += frames as u64;
         stats.callbacks += 1;
-        stats.rms = rms;
-        stats.peak = peak;
     }
-    if let Ok(mut queue) = queue.try_lock() {
-        if frames > MAX_QUEUED_FRAMES {
-            queue.dropped += frames as u64;
-            return;
+    let Ok(mut queue) = queue.try_lock() else {
+        if let Ok(mut stats) = stats.try_lock() {
+            stats.queue_busy = stats.queue_busy.saturating_add(1);
         }
-        while queue.frames + frames > MAX_QUEUED_FRAMES {
-            let Some(old) = queue.chunks.pop_front() else {
-                break;
-            };
-            queue.frames -= old.frames;
-            queue.dropped += old.frames as u64;
-        }
-        queue.frames += frames;
-        queue.chunks.push_back(CapturedChunk {
-            samples: data.to_vec(),
-            frames,
-        });
+        return;
+    };
+    if frames > MAX_QUEUED_FRAMES {
+        queue.dropped += frames as u64;
+        return;
     }
+    while queue.frames + frames > MAX_QUEUED_FRAMES {
+        let Some(old) = queue.chunks.pop_front() else {
+            break;
+        };
+        queue.frames -= old.frames;
+        queue.dropped += old.frames as u64;
+    }
+    queue.frames += frames;
+    queue.chunks.push_back(CapturedChunk {
+        // Drop any trailing partial frame so stereo interleave cannot shift.
+        samples: data[..frames * channels].to_vec(),
+        frames,
+        timestamp_us,
+    });
+    drop(queue);
     data_ready.notify_one();
 }
 
@@ -245,6 +282,7 @@ fn start_pipewire(
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let thread = thread::spawn(move || {
         let result = (|| -> Result<(), String> {
+            let started = std::time::Instant::now();
             pipewire::init();
             let mainloop = pipewire::main_loop::MainLoopRc::new(None).map_err(|e| e.to_string())?;
             let context =
@@ -255,16 +293,19 @@ fn start_pipewire(
                 *pipewire::keys::MEDIA_CATEGORY => "Capture",
                 *pipewire::keys::MEDIA_ROLE => "Music",
                 *pipewire::keys::STREAM_CAPTURE_SINK => "true",
+                *pipewire::keys::NODE_LATENCY => "480/48000",
             };
             let stream =
                 pipewire::stream::StreamBox::new(&core, "audiobridge-system-output", props)
                     .map_err(|e| e.to_string())?;
+            let format_stats = Arc::clone(&stats);
+            let mut scratch = Vec::with_capacity(4096);
             let listener = stream
                 .add_local_listener_with_user_data(PipeWireUserData {
                     format: Default::default(),
                     valid_format: false,
                 })
-                .param_changed(|_, user_data, id, param| {
+                .param_changed(move |_, user_data, id, param| {
                     let Some(param) = param else {
                         return;
                     };
@@ -276,6 +317,12 @@ fn start_pipewire(
                     }
                     user_data.valid_format = user_data.format.rate() == DEFAULT_SAMPLE_RATE
                         && user_data.format.channels() == u32::from(DEFAULT_CHANNELS);
+                    // Format negotiation runs on the mainloop thread, not the
+                    // realtime process callback, so a blocking lock is safe and
+                    // avoids leaving the status stuck at "unavailable".
+                    if let Ok(mut stats) = format_stats.lock() {
+                        stats.format_valid = user_data.valid_format;
+                    }
                     if !user_data.valid_format {
                         tracing::warn!(
                             rate = user_data.format.rate(),
@@ -301,10 +348,10 @@ fn start_pipewire(
                     let Some(raw) = data.data() else {
                         return;
                     };
-                    let Some(samples) = decode_pipewire_samples(raw, offset, size) else {
+                    if decode_pipewire_samples(raw, offset, size, &mut scratch).is_none() {
                         return;
-                    };
-                    record_chunk(&queue, &stats, &data_ready, &samples);
+                    }
+                    record_chunk(&queue, &stats, &data_ready, &scratch, started);
                     let _ = user_data;
                 })
                 .register()
@@ -359,16 +406,18 @@ fn start_pipewire(
 }
 
 #[cfg(target_os = "linux")]
-fn decode_pipewire_samples(raw: &[u8], offset: usize, size: usize) -> Option<Vec<f32>> {
+fn decode_pipewire_samples(
+    raw: &[u8],
+    offset: usize,
+    size: usize,
+    samples: &mut Vec<f32>,
+) -> Option<()> {
     let end = offset.checked_add(size)?;
     let bytes = raw.get(offset..end)?;
     let (raw_samples, _) = bytes.as_chunks::<4>();
-    Some(
-        raw_samples
-            .iter()
-            .map(|chunk| f32::from_le_bytes(*chunk))
-            .collect(),
-    )
+    samples.clear();
+    samples.extend(raw_samples.iter().map(|chunk| f32::from_le_bytes(*chunk)));
+    Some(())
 }
 
 #[cfg(target_os = "linux")]
@@ -400,6 +449,7 @@ mod tests {
         q.chunks.push_back(CapturedChunk {
             samples: vec![0.0; MAX_QUEUED_FRAMES],
             frames: MAX_QUEUED_FRAMES,
+            timestamp_us: 0,
         });
         q.frames = MAX_QUEUED_FRAMES;
         while q.frames + 480 > MAX_QUEUED_FRAMES {
@@ -409,9 +459,14 @@ mod tests {
         q.chunks.push_back(CapturedChunk {
             samples: vec![0.0; 480],
             frames: 480,
+            timestamp_us: 0,
         });
         q.frames += 480;
         assert_eq!(q.frames, 480);
+    }
+    #[test]
+    fn queue_budget_is_150_ms_at_48_khz() {
+        assert_eq!(MAX_QUEUED_FRAMES, 7_200);
     }
     #[cfg(not(target_os = "linux"))]
     #[test]
@@ -426,7 +481,11 @@ mod tests {
         raw.extend_from_slice(&0.25_f32.to_le_bytes());
         raw.extend_from_slice(&(-0.5_f32).to_le_bytes());
         raw.extend_from_slice(&[0xcc, 0xdd]);
-        let samples = decode_pipewire_samples(&raw, 2, 8).expect("valid chunk");
+        let mut samples = vec![9.0; 8];
+        decode_pipewire_samples(&raw, 2, 8, &mut samples).expect("valid chunk");
         assert_eq!(samples, vec![0.25, -0.5]);
+        // The scratch buffer is reused, so stale samples must not survive.
+        decode_pipewire_samples(&raw, 2, 4, &mut samples).expect("valid chunk");
+        assert_eq!(samples, vec![0.25]);
     }
 }

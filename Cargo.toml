@@ -6,7 +6,7 @@ resolver = "2"
 edition = "2024"
 version = "0.1.0"
 license = "MIT"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [workspace.dependencies]
 anyhow = "1"
@@ -27,3 +27,4 @@ qrcode = "0.14"
 mdns-sd = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 pipewire = "0.10.1"
+subtle = "2"

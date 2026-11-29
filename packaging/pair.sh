@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-url=$(journalctl --user -u audiobridge.service -n 20 --no-pager | sed -n 's/.*AudioBridge listening on \(http[^ ]*\).*/\1/p' | tail -n 1)
+if ! command -v audiobridge >/dev/null 2>&1; then
+  printf 'audiobridge was not found on PATH. Install it or run %s from the project checkout.\n' \
+    "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/target/release/audiobridge-daemon pair" >&2
+  exit 1
+fi
+
+url=$(audiobridge pair | sed -n '1p')
 if [[ -z "$url" ]]; then
-  printf 'AudioBridge URL was not found in the recent service log.\n' >&2
+  printf 'audiobridge pair did not return a URL.\n' >&2
   exit 1
 fi
 printf '%s\n' "$url"

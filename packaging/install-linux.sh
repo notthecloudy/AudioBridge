@@ -17,4 +17,4 @@ case ":${PATH}:" in
   *:"$HOME/.local/bin":*) ;;
   *) printf 'Add this to your shell profile: export PATH="$HOME/.local/bin:$PATH"\n' ;;
 esac
-printf 'AudioBridge is active. Pair with: journalctl --user -u audiobridge.service -n 5 --no-pager\n'
+printf 'AudioBridge is active. Pair with: audiobridge pair\n'

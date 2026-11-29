@@ -5,14 +5,14 @@ AudioBridge is a local-network PC audio receiver for phones and tablets. The Rus
 ## Features
 
 - Linux PipeWire sink-monitor capture with an explicit 48 kHz stereo F32LE contract.
-- Three audio profiles: `low`/Game (10 ms, 128 kbps, FEC), `balanced` (20 ms, 192 kbps, FEC), and `music` (20 ms, 256 kbps).
+- Three audio profiles: `low` (10 ms, 128 kbps, FEC), `balanced` (20 ms, 192 kbps, FEC, default), and `music` (20 ms, 256 kbps).
 - Callback-driven capture, bounded queueing, paced WebRTC writes, and shared encoding for multiple receivers.
 - Automatic mobile reconnect with exponential backoff.
 - Background-friendly mobile playback initialization, visibility recovery, and Media Session controls.
 - Installable mobile PWA with app icon, safe-area layout, and offline shell.
 - Receiver controls for profile, volume, bass EQ, pairing-link copy, and live capture/network diagnostics.
-- Browser-side adaptive jitter-buffer targets and bounded playback clock correction based on WebRTC jitter-buffer delay and emitted-sample telemetry, with smoothed proportional/integral correction.
-- JSON status endpoints: `/api/status`, `/api/metrics`.
+- Fixed per-profile receiver jitter targets (Low 20 ms, Balanced 40 ms, Music 60 ms) applied through `jitterBufferTarget`/`playoutDelayHint`. There is no playback-rate or drift correction: the receiver does not resample or bend the playback clock.
+- JSON status endpoints: `/api/status`, `/api/metrics`, all token-authenticated.
 - Persistent 64-character static token mode with restrictive file permissions.
 - Persistent TOML configuration at `~/.config/audiobridge/config.toml`.
 - Built-in pairing page and QR code at `/pair`, plus `audiobridge pair`.
@@ -22,18 +22,33 @@ AudioBridge is a local-network PC audio receiver for phones and tablets. The Rus
 ## Run
 
 ```sh
-cargo run -p audiobridge-daemon -- --static-token --mode music
+cargo run -p audiobridge-daemon -- --static-token --mode balanced
 ```
 
-The daemon listens on `0.0.0.0:8765` by default. Open the LAN URL printed in the logs on the phone. Use `--bind`, `--port`, and `--mode low|balanced|music` to override defaults. Environment equivalents are `AUDIOBRIDGE_BIND`, `AUDIOBRIDGE_PORT`, and `AUDIOBRIDGE_MODE`.
+The daemon listens on `0.0.0.0:8765` by default. The default profile is `balanced`, and the receiver starts at 100% volume. Use `--bind`, `--port`, and `--mode low|balanced|music` to override defaults. Environment equivalents are `AUDIOBRIDGE_BIND`, `AUDIOBRIDGE_PORT`, and `AUDIOBRIDGE_MODE`.
 
-Configuration is loaded from `~/.config/audiobridge/config.toml` when present. CLI flags override environment variables, which override the file. Copy `packaging/audiobridge.config.toml.example` as a starting point. Print the current static-token pairing links with:
+The startup log prints the base URL only; it no longer contains the token. Get the tokenized phone URL with:
 
 ```sh
 audiobridge pair
 ```
 
-With `mdns = true`, the service advertises `_audiobridge._tcp.local.` and can be opened as `http://audiobridge.local:8765/pair` on networks that support mDNS. On Linux, call `/api/sources?token=TOKEN` to list real PipeWire audio nodes, then set `source_node` to a node ID from that list to capture a specific sink or application stream instead of the default sink monitor. The node must expose a compatible 48 kHz stereo stream. Application streams appear when the application is actively producing audio; this is not a substring guess or a fake selector. The Health screen reports the current WebRTC jitter-buffer playout delay and packet loss while connected.
+That command prints the receiver URL (`http://HOST:8765/?token=...`) on the first line and the pairing page URL on the second. It reads the same static token file as the running service, so start the daemon in static-token mode first (see below).
+
+Configuration is loaded from `~/.config/audiobridge/config.toml` when present. CLI flags override environment variables, which override the file. Copy `packaging/audiobridge.config.toml.example` as a starting point.
+
+### Authentication
+
+Every control and data route requires the 64-character token: `/api/*` (including `/api/status`, `/api/metrics`, `/api/sources`, `/api/settings`, `/api/volume`, and `/api/diagnostics/tone.wav`), `/pair`, `/pair.svg`, and `/ws`. Present it either way:
+
+- Query string: `?token=TOKEN` (used by QR links, the receiver, and the WebSocket).
+- Header: `Authorization: Bearer TOKEN` (used by `curl` and scripts).
+
+The static pages `/`, `/app.js`, `/styles.css`, `/manifest.webmanifest`, `/icon.svg`, and `/sw.js` are served without authentication but are inert without a token. Unauthenticated requests to protected routes return `401`; ten failures from one address inside a minute block that address for a minute with `429 Too Many Requests` and `Retry-After`. Protected responses carry `Cache-Control: no-store`. The token is compared in constant time and is never written to the log.
+
+With `mdns = true`, the daemon advertises `_audiobridge._tcp.local.` as `audiobridge.local` with TXT `path=/`. That advertisement is unauthenticated and carries no token: `/` serves the inert app shell, and every control/audio route behind it requires the token. Use `audiobridge pair` for a tokenized URL, or open `http://audiobridge.local:8765/?token=TOKEN`.
+
+On Linux, call `/api/sources?token=TOKEN` to list real PipeWire audio nodes, then set `source_node` to a node ID from that list to capture a specific sink or application stream instead of the default sink monitor. The node must expose a compatible 48 kHz stereo stream. Application streams appear when the application is actively producing audio; this is not a substring guess or a fake selector. The receiver does not yet have an in-page source picker; set `source_node` in the config file. The Health screen reports the current WebRTC jitter-buffer playout delay and packet loss while connected.
 
 ## Install on Linux
 
@@ -42,31 +57,38 @@ cargo build --release -p audiobridge-daemon
 mkdir -p ~/.local/bin
 ln -sfn "$PWD/target/release/audiobridge-daemon" ~/.local/bin/audiobridge
 
-audiobridge --static-token --mode music
+audiobridge --static-token --mode balanced
 ```
 
 The first static-token run creates `~/.config/audiobridge/token` with mode `600`; subsequent runs reuse it. Rotate or display the token with:
 
 ```sh
-audiobridge --static-token --rotate-token   # restart the service afterward
-audiobridge --static-token --show-token
+audiobridge --static-token --rotate-token   # prints the new token; restart the service afterward
+audiobridge --show-token                    # prints the token and exits
+cat ~/.config/audiobridge/token             # same token, no daemon start
 ```
+
+`--show-token` prints the token and exits, creating the token file if needed; it never starts the daemon. Prefer `audiobridge pair` for a ready-to-open URL.
 
 For startup, install `packaging/audiobridge.service` into `~/.config/systemd/user/`, then run:
 
 ```sh
 systemctl --user daemon-reload
 systemctl --user enable --now audiobridge.service
-journalctl --user -u audiobridge.service -f
+audiobridge pair
 ```
+
+The service unit runs with `--static-token`, so `audiobridge pair` always reads the same token the service uses. `journalctl --user -u audiobridge.service -f` shows status and errors only; the token is not logged.
 
 ## Diagnostics and testing
 
 ```sh
-curl http://127.0.0.1:8765/api/status
-curl http://127.0.0.1:8765/api/metrics
-curl "http://127.0.0.1:8765/api/diagnostics/tone.wav?token=TOKEN&frequency=440&duration_ms=1000" -o /tmp/audiobridge-tone.wav
-curl "http://127.0.0.1:8765/api/sources?token=TOKEN"
+TOKEN=$(cat ~/.config/audiobridge/token)          # or: audiobridge --show-token
+curl "http://127.0.0.1:8765/api/status?token=$TOKEN"
+curl "http://127.0.0.1:8765/api/metrics?token=$TOKEN"
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8765/api/metrics
+curl "http://127.0.0.1:8765/api/diagnostics/tone.wav?token=$TOKEN&frequency=440&duration_ms=1000" -o /tmp/audiobridge-tone.wav
+curl "http://127.0.0.1:8765/api/sources?token=$TOKEN"
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --release -p audiobridge-daemon opus_throughput_benchmark -- --ignored --nocapture
@@ -83,7 +105,7 @@ Set-ExecutionPolicy -Scope Process Bypass
 .\packaging\build-windows.ps1
 ```
 
-It creates `dist\audiobridge-windows-x64.zip` containing `audiobridge.exe`. From Linux, MinGW builds are available with `./packaging/build-windows.sh`; this creates `dist/audiobridge-windows-x64-gnu.zip`. The generated GNU executable was run under Wine for CLI, token persistence, startup, and HTTP smoke tests. Native Windows WASAPI loopback fidelity still requires testing on Windows hardware.
+It creates `dist\audiobridge-windows-x64.zip` containing `audiobridge.exe`. From Linux, MinGW builds are available with `./packaging/build-windows.sh`; this creates `dist/audiobridge-windows-x64-gnu.zip`. The generated GNU executable was exercised under Wine for CLI behavior, static-token persistence, and daemon startup. HTTP checks must now authenticate: `/api/status` without a token returns `401`, and the same request with `?token=...` or `Authorization: Bearer ...` succeeds. Native Windows WASAPI loopback fidelity still requires testing on Windows hardware.
 
 The Music profile remains high-quality Opus rather than mathematically lossless PCM. The receiver EQ and limiter are client-side Web Audio processing, so they do not add server bandwidth or encode cost. A true lossless PCM/DataChannel mode is intentionally separate work because it needs negotiated flow control and substantially higher LAN bandwidth.
 
@@ -96,7 +118,7 @@ For local installation and testing helpers:
 ./packaging/network-test.sh enp3s0 loss     # 5% loss test
 ```
 
-The network helper requires `tc` and `sudo`; it removes its temporary impairment on exit.
+The network helper requires `tc` and `sudo`, plus a token from `$AUDIOBRIDGE_TOKEN`, `$AUDIOBRIDGE_TOKEN_FILE`, or the default token file; it removes its temporary impairment on exit. It calls `/api/metrics?token=...` and fails with a clear message if no token is available.
 
 ## Platform capture status
 
@@ -108,7 +130,7 @@ macOS currently fails explicitly instead of treating the default output device a
 
 For direct TLS/WSS, set both `tls_cert` and `tls_key` in the TOML file (or `AUDIOBRIDGE_TLS_CERT` and `AUDIOBRIDGE_TLS_KEY`). The daemon then serves HTTPS and the browser automatically upgrades signaling to WSS. Use a certificate whose SAN includes the hostname/IP used by the phone; self-signed certificates may require one-time browser trust. Do not expose the service directly to the internet.
 
-The `/pair` page and `/pair.svg` endpoint generate QR codes internally; `pair.sh` remains available for terminal workflows and no longer requires `qrencode` for browser pairing.
+The `/pair` page and `/pair.svg` endpoint generate QR codes internally and require the token, so open them through `audiobridge pair`. `pair.sh` remains available for terminal workflows; it prints the URL from `audiobridge pair` and adds a terminal QR code when `qrencode` is installed.
 
 ### Background playback notes
 

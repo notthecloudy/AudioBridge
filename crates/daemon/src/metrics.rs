@@ -11,6 +11,7 @@ pub struct PipelineMetrics {
     write_errors: AtomicU64,
     paced_frames: AtomicU64,
     underruns: AtomicU64,
+    dropped_frames: AtomicU64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -22,6 +23,7 @@ pub struct MetricsSnapshot {
     pub write_errors: u64,
     pub paced_frames: u64,
     pub underruns: u64,
+    pub dropped_frames: u64,
 }
 
 impl PipelineMetrics {
@@ -34,6 +36,7 @@ impl PipelineMetrics {
             write_errors: AtomicU64::new(0),
             paced_frames: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
+            dropped_frames: AtomicU64::new(0),
         }
     }
 
@@ -55,6 +58,9 @@ impl PipelineMetrics {
     pub fn underrun(&self) {
         self.underruns.fetch_add(1, Ordering::Relaxed);
     }
+    pub fn frame_dropped(&self) {
+        self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+    }
 
     pub fn snapshot(&self) -> MetricsSnapshot {
         MetricsSnapshot {
@@ -65,6 +71,7 @@ impl PipelineMetrics {
             write_errors: self.write_errors.load(Ordering::Relaxed),
             paced_frames: self.paced_frames.load(Ordering::Relaxed),
             underruns: self.underruns.load(Ordering::Relaxed),
+            dropped_frames: self.dropped_frames.load(Ordering::Relaxed),
         }
     }
 }
@@ -87,6 +94,7 @@ mod tests {
         metrics.encode_failed();
         metrics.write_failed();
         metrics.underrun();
+        metrics.frame_dropped();
         let snapshot = metrics.snapshot();
         assert_eq!(snapshot.encoded_frames, 1);
         assert_eq!(snapshot.encoded_bytes, 42);
@@ -94,5 +102,6 @@ mod tests {
         assert_eq!(snapshot.encode_errors, 1);
         assert_eq!(snapshot.write_errors, 1);
         assert_eq!(snapshot.underruns, 1);
+        assert_eq!(snapshot.dropped_frames, 1);
     }
 }

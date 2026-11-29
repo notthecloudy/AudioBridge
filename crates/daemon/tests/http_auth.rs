@@ -1,0 +1,243 @@
+//! End-to-end checks for the daemon's authentication middleware and rate
+//! limiter. The daemon is spawned as a real process so the router wiring,
+//! `ConnectInfo` extraction, and static token file handling are exercised
+//! together.
+
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const SPAWN_ATTEMPTS: u32 = 3;
+
+struct Daemon {
+    child: Child,
+    dir: PathBuf,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct Response {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Response {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+fn spawn_daemon(label: &str) -> (Daemon, u16) {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "audiobridge-http-auth-{label}-{}-{unique}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let token_path = dir.join("token");
+    fs::write(&token_path, format!("{TOKEN}\n")).unwrap();
+
+    for attempt in 0..SPAWN_ATTEMPTS {
+        // A fresh port per attempt avoids racing a listener that grabbed the
+        // previous one between our probe and the daemon's bind.
+        let port = free_port();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_audiobridge-daemon"))
+            .arg("--bind")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(port.to_string())
+            .arg("--static-token")
+            .env("AUDIOBRIDGE_TOKEN_FILE", &token_path)
+            .env("AUDIOBRIDGE_STATIC_TOKEN", "1")
+            .env("AUDIOBRIDGE_CONFIG", dir.join("config.toml"))
+            .env("AUDIOBRIDGE_MDNS", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn audiobridge-daemon");
+        if child.try_wait().expect("poll daemon").is_some() {
+            let _ = child.wait();
+            continue;
+        }
+        if wait_until_listening(&mut child, port) {
+            return (Daemon { child, dir }, port);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        eprintln!(
+            "audiobridge-daemon attempt {} of {SPAWN_ATTEMPTS} on port {port} failed",
+            attempt + 1
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    panic!("daemon failed to start after {SPAWN_ATTEMPTS} attempts");
+}
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().unwrap().port()
+}
+
+/// Probes with the token so a stale listener on a reused port cannot pass for
+/// the daemon under test.
+fn wait_until_listening(child: &mut Child, port: u16) -> bool {
+    for _ in 0..150 {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return false,
+            Ok(None) => {}
+        }
+        if let Some(response) = try_http_timeout(
+            port,
+            "GET",
+            &format!("/api/status?token={TOKEN}"),
+            None,
+            Duration::from_secs(1),
+        ) && response.status == 200
+        {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+fn try_http(port: u16, method: &str, path: &str, body: Option<&str>) -> Option<Response> {
+    try_http_timeout(port, method, path, body, Duration::from_secs(10))
+}
+
+fn try_http_timeout(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    timeout: Duration,
+) -> Option<Response> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    stream.set_read_timeout(Some(timeout)).ok()?;
+    let body = body.unwrap_or("");
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if !body.is_empty() {
+        request.push_str("Content-Type: application/json\r\n");
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).ok()?;
+    Some(parse_response(&raw))
+}
+
+fn http(port: u16, method: &str, path: &str, body: Option<&str>) -> Response {
+    try_http(port, method, path, body).expect("HTTP request to daemon")
+}
+
+fn parse_response(raw: &str) -> Response {
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw, ""));
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .expect("status line");
+    let headers = lines
+        .filter_map(|line| {
+            line.split_once(':')
+                .map(|(key, value)| (key.to_owned(), value.trim().to_owned()))
+        })
+        .collect();
+    Response {
+        status,
+        headers,
+        body: body.to_owned(),
+    }
+}
+
+#[test]
+fn static_routes_are_public_and_api_requires_a_token() {
+    let (_daemon, port) = spawn_daemon("auth");
+
+    let index = http(port, "GET", "/", None);
+    assert_eq!(index.status, 200, "index should be public");
+
+    let unauthorized = http(port, "GET", "/api/status", None);
+    assert_eq!(unauthorized.status, 401);
+    assert_eq!(unauthorized.header("cache-control"), Some("no-store"));
+    assert_eq!(unauthorized.header("www-authenticate"), Some("Bearer"));
+
+    let status = http(port, "GET", &format!("/api/status?token={TOKEN}"), None);
+    assert_eq!(status.status, 200);
+    assert!(
+        !status.body.contains("pairing_url"),
+        "status response leaked a pairing_url: {}",
+        status.body
+    );
+
+    let settings_without_token = http(port, "POST", "/api/settings", Some(r#"{"mode":"Low"}"#));
+    assert_eq!(
+        settings_without_token.status, 401,
+        "auth must run before JSON extraction"
+    );
+
+    let settings_with_token = http(
+        port,
+        "POST",
+        &format!("/api/settings?token={TOKEN}"),
+        Some(r#"{"mode":"Low"}"#),
+    );
+    assert_eq!(settings_with_token.status, 204);
+
+    let pair_without_token = http(port, "GET", "/pair", None);
+    assert_eq!(pair_without_token.status, 401);
+
+    let pair = http(port, "GET", &format!("/pair?token={TOKEN}"), None);
+    assert_eq!(pair.status, 200);
+    assert_eq!(pair.header("cache-control"), Some("no-store"));
+}
+
+#[test]
+fn repeated_auth_failures_are_rate_limited() {
+    let (_daemon, port) = spawn_daemon("limit");
+
+    let mut attempts = 0;
+    let mut blocked = None;
+    for _ in 0..30 {
+        attempts += 1;
+        let response = http(port, "GET", "/api/status", None);
+        if response.status == 429 {
+            assert_eq!(response.header("cache-control"), Some("no-store"));
+            assert_eq!(response.header("www-authenticate"), Some("Bearer"));
+            blocked = response.header("retry-after").map(str::to_owned);
+            break;
+        }
+        assert_eq!(response.status, 401);
+    }
+    assert!(
+        blocked.is_some(),
+        "expected a 429 within {attempts} unauthenticated requests"
+    );
+}

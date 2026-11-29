@@ -65,11 +65,11 @@ enum Vectors {
         data.map { String(format: "%02x", $0) }.joined()
     }
 
-    static func serverDatagram(_ hex: String) -> ABPDatagram {
-        ABPDatagram.parse(hex(hex), direction: .serverToClient)!
+    static func serverDatagram(_ hexString: String) -> ABPDatagram {
+        ABPDatagram.parse(hex(hexString), direction: .serverToClient)!
     }
 
-    static func clientDatagram(_ hex: String) -> ABPDatagram {
-        ABPDatagram.parse(hex(hex), direction: .clientToServer)!
+    static func clientDatagram(_ hexString: String) -> ABPDatagram {
+        ABPDatagram.parse(hex(hexString), direction: .clientToServer)!
     }
 }

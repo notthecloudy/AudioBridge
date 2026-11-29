@@ -1,0 +1,14 @@
+{
+  "name": "AudioBridge Local Receiver",
+  "short_name": "AudioBridge",
+  "description": "A private local-network audio receiver.",
+  "start_url": ".",
+  "scope": ".",
+  "display": "standalone",
+  "orientation": "portrait",
+  "theme_color": "#0d0e12",
+  "background_color": "#0d0e12",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

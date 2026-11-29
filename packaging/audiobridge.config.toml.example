@@ -1,0 +1,11 @@
+# Copy to ~/.config/audiobridge/config.toml
+bind = "0.0.0.0"
+port = 8765
+mode = "music"
+# PipeWire node ID from `wpctl status`; omit to capture the default sink monitor.
+# source_node = 123
+mdns = true
+
+# Enable direct HTTPS/WSS. Both files are required.
+# tls_cert = "/home/you/.config/audiobridge/tls/cert.pem"
+# tls_key = "/home/you/.config/audiobridge/tls/key.pem"

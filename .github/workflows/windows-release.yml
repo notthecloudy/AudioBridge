@@ -1,0 +1,35 @@
+name: Windows release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+      - name: Build release executable
+        run: cargo build --release --target x86_64-pc-windows-msvc -p audiobridge-daemon
+      - name: Package executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist\windows-x64 | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\audiobridge-daemon.exe dist\windows-x64\audiobridge.exe
+          Copy-Item README.md dist\windows-x64\README.md
+          Compress-Archive -Path dist\windows-x64\* -DestinationPath dist\audiobridge-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audiobridge-windows-x64
+          path: dist/audiobridge-windows-x64.zip
+      - name: Attach release asset
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/audiobridge-windows-x64.zip

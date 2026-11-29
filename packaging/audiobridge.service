@@ -1,0 +1,16 @@
+[Unit]
+Description=AudioBridge local audio receiver
+After=network-online.target pipewire.service wireplumber.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/audiobridge --static-token --mode music
+Environment=AUDIOBRIDGE_STATIC_TOKEN=1
+Environment=AUDIOBRIDGE_TOKEN_FILE=%h/.config/audiobridge/token
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

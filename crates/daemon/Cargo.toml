@@ -25,7 +25,6 @@ qrcode.workspace = true
 mdns-sd.workspace = true
 rustls.workspace = true
 subtle.workspace = true
-include_dir.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire.workspace = true

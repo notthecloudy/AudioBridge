@@ -30,18 +30,16 @@ jobs:
             pkg-config \
             cmake
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Build web UI
-        working-directory: web-ui
-        run: npm ci && npm run build
       - name: Format
         run: cargo fmt --check
       - name: Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Test
         run: cargo test --workspace
+      - name: Web syntax
+        run: |
+          node --check web/app.js
+          node --check web/sw.js
 
   windows:
     runs-on: windows-latest

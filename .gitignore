@@ -1,7 +1,5 @@
 /target
 /dist
-web-ui/node_modules/
-# web-ui/dist is committed on purpose (embedded by the daemon at build time).
 *.log
 .DS_Store
 *.swp

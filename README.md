@@ -39,16 +39,6 @@ That command prints the receiver URL (`http://HOST:8765/?token=...`) on the firs
 
 Configuration is loaded from `~/.config/audiobridge/config.toml` when present. CLI flags override environment variables, which override the file. Copy `packaging/audiobridge.config.toml.example` as a starting point.
 
-### Web frontend
-
-The browser receiver lives in `web-ui/` (React/Vite). `web-ui/dist/` is embedded into the daemon at compile time, so build it BEFORE `cargo build`:
-
-```sh
-cd web-ui && npm ci && npm run build
-```
-
-The built `dist` is committed to the repo, so a plain `cargo build` also works without Node. Hashed files under `/assets/` are served with immutable caching; unknown non-API paths fall back to `index.html` (SPA), while `/sw.js` and `/` are served `no-store` so updates land immediately.
-
 ### Native iOS app (ABP/1)
 
 The daemon also serves the native iOS receiver over **ABP/1 UDP on port `47832`** by default. `audiobridge pair` and the `/pair` page emit a second QR for the app; `/pair/ios.svg` renders only the ABP QR. The browser receiver remains the fallback. Disable the UDP transport with `--no-audio` (or `audio = false` in the TOML file). Change the port with `--audio-port PORT`, `audio_port` in the TOML file, or `AUDIOBRIDGE_AUDIO_PORT`. Allow inbound **UDP 47832** (or the configured port) through the host firewall; on Windows the installer's firewall rule covers it. The pairing QR contains the token, so treat it as a secret.
@@ -60,7 +50,7 @@ Every control and data route requires the 64-character token: `/api/*` (includin
 - Query string: `?token=TOKEN` (used by QR links, the receiver, and the WebSocket).
 - Header: `Authorization: Bearer TOKEN` (used by `curl` and scripts).
 
-The web frontend (`/`, `/assets/*`, `/manifest.webmanifest`, `/icon.svg`, `/sw.js`) is served without authentication but is inert without a token. Unauthenticated requests to protected routes return `401`; ten failures from one address inside a minute block that address for a minute with `429 Too Many Requests` and `Retry-After`. Protected responses carry `Cache-Control: no-store`. The token is compared in constant time and is never written to the log. `/api/status` reports `auth_required` (`true` unless no-auth mode below is on) so a client knows whether to ask for a token.
+The static pages `/`, `/app.js`, `/styles.css`, `/manifest.webmanifest`, `/icon.svg`, and `/sw.js` are served without authentication but are inert without a token. Unauthenticated requests to protected routes return `401`; ten failures from one address inside a minute block that address for a minute with `429 Too Many Requests` and `Retry-After`. Protected responses carry `Cache-Control: no-store`. The token is compared in constant time and is never written to the log. `/api/status` reports `auth_required` (`true` unless no-auth mode below is on) so a client knows whether to ask for a token.
 
 #### No-pairing mode (`--no-auth`)
 

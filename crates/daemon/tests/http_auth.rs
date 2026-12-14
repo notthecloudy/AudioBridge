@@ -226,41 +226,46 @@ fn static_routes_are_public_and_api_requires_a_token() {
     let index = http(port, "GET", "/", None);
     assert_eq!(index.status, 200, "index should be public");
     assert!(
-        index.body.contains("<div id=\"root\"") || index.body.contains("type=\"module\""),
-        "index should be the embedded frontend shell: {}",
-        &index.body[..index.body.len().min(200)]
+        index.body.contains("audiobridge pair"),
+        "index should be the old hand-written receiver UI"
     );
-    assert_eq!(index.header("cache-control"), Some("no-store"));
+
+    let app_script = http(port, "GET", "/app.js", None);
+    assert_eq!(app_script.status, 200, "app.js should be public");
+    assert!(
+        app_script
+            .header("content-type")
+            .is_some_and(|value| value.contains("javascript"))
+    );
+    assert_eq!(app_script.header("cache-control"), Some("no-store"));
+
+    let styles = http(port, "GET", "/styles.css", None);
+    assert_eq!(styles.status, 200, "styles.css should be public");
+    assert!(
+        styles
+            .header("content-type")
+            .is_some_and(|value| value.contains("text/css"))
+    );
+
+    let manifest = http(port, "GET", "/manifest.webmanifest", None);
+    assert_eq!(manifest.status, 200, "manifest should be public");
+    assert_eq!(
+        manifest.header("content-type"),
+        Some("application/manifest+json")
+    );
+
+    let icon = http(port, "GET", "/icon.svg", None);
+    assert_eq!(icon.status, 200, "icon should be public");
+    assert_eq!(icon.header("content-type"), Some("image/svg+xml"));
 
     let service_worker = http(port, "GET", "/sw.js", None);
-    assert_eq!(service_worker.status, 200);
+    assert_eq!(service_worker.status, 200, "sw.js should be public");
     assert!(
         service_worker
             .header("content-type")
-            .is_some_and(|value| value.contains("javascript")),
-        "sw.js must be served as javascript: {:?}",
-        service_worker.header("content-type")
+            .is_some_and(|value| value.contains("javascript"))
     );
     assert_eq!(service_worker.header("cache-control"), Some("no-store"));
-
-    // The hashed asset referenced by index.html gets immutable caching.
-    if let Some(start) = index.body.find("/assets/") {
-        let rest = &index.body[start..];
-        let end = rest.find(['"', '\'']).unwrap_or(rest.len());
-        let asset = http(port, "GET", &rest[..end], None);
-        assert_eq!(asset.status, 200, "embedded asset should be public");
-        assert_eq!(
-            asset.header("cache-control"),
-            Some("public, max-age=31536000, immutable")
-        );
-    }
-
-    // SPA fallback: unknown non-API paths serve the shell; unknown API paths 404.
-    let spa = http(port, "GET", "/some/client/route", None);
-    assert_eq!(spa.status, 200);
-    assert!(spa.body.contains("<div id=\"root\""));
-    let unknown_api = http(port, "GET", "/api/unknown", None);
-    assert_eq!(unknown_api.status, 404);
 
     let unauthorized = http(port, "GET", "/api/status", None);
     assert_eq!(unauthorized.status, 401);

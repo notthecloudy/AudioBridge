@@ -18,7 +18,7 @@ use audiobridge_core::{AudioFormat, LatencyMode};
 use axum::{
     Json, Router,
     extract::{
-        ConnectInfo, Path, Query, Request, State,
+        ConnectInfo, Query, Request, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -39,11 +39,6 @@ use std::{
 use tokio::sync::{RwLock, broadcast, mpsc};
 use tracing::info;
 use transport::AudioTrack;
-
-/// Web receiver frontend, embedded at compile time from `web-ui/dist`
-/// (build it with `npm run build` in `web-ui/` before `cargo build`).
-static WEB_DIST: include_dir::Dir<'_> =
-    include_dir::include_dir!("$CARGO_MANIFEST_DIR/../../web-ui/dist");
 
 #[derive(Clone)]
 struct AppState {
@@ -251,6 +246,13 @@ async fn main() -> Result<()> {
     } else {
         drop(abp_sink);
     }
+    let public = Router::new()
+        .route("/", get(index))
+        .route("/styles.css", get(styles))
+        .route("/app.js", get(app_script))
+        .route("/manifest.webmanifest", get(manifest))
+        .route("/icon.svg", get(icon))
+        .route("/sw.js", get(service_worker));
     let protected = Router::new()
         .route("/pair", get(pair))
         .route("/pair.svg", get(pair_qr))
@@ -264,14 +266,7 @@ async fn main() -> Result<()> {
         .route("/api/volume", post(volume))
         .route("/ws", get(ws))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
-    // Static frontend last: the wildcard must not shadow the routes above.
-    let app = protected
-        .merge(
-            Router::new()
-                .route("/", get(index))
-                .route("/{*path}", get(static_asset)),
-        )
-        .with_state(state.clone());
+    let app = public.merge(protected).with_state(state.clone());
     let addr = SocketAddr::from((config.bind, config.port));
     let access_host = display_host(config.bind);
     let secure = config.tls_cert.is_some();
@@ -460,68 +455,8 @@ fn write_mode(mode: &std::sync::RwLock<LatencyMode>, selected: LatencyMode) {
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = selected;
 }
 
-async fn index() -> Response {
-    serve_index()
-}
-
-fn serve_index() -> Response {
-    match WEB_DIST.get_file("index.html") {
-        Some(file) => serve_embedded("index.html", file),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
-}
-
-/// Serves one embedded dist file. Hashed `/assets/*` files are immutable;
-/// `index.html` and `sw.js` must never be cached so updates land immediately.
-fn serve_embedded(path: &str, file: &'static include_dir::File<'static>) -> Response {
-    let mut response = file.contents().into_response();
-    let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(content_type(path)),
-    );
-    if path.starts_with("assets/") {
-        headers.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=31536000, immutable"),
-        );
-    } else if path == "index.html" || path == "sw.js" {
-        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    }
-    response
-}
-
-fn content_type(path: &str) -> &'static str {
-    match path.rsplit('.').next() {
-        Some("html") => "text/html; charset=utf-8",
-        Some("js") | Some("mjs") => "text/javascript; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        Some("svg") => "image/svg+xml",
-        Some("webmanifest") => "application/manifest+json",
-        Some("json") => "application/json",
-        Some("ico") => "image/x-icon",
-        Some("wasm") => "application/wasm",
-        _ => "application/octet-stream",
-    }
-}
-
-/// SPA fallback for the embedded frontend. API/WebSocket paths 404 here
-/// (their real routes are registered before this wildcard); every other
-/// unknown path serves `index.html` so client-side routes work on refresh.
-async fn static_asset(Path(path): Path<String>) -> Response {
-    let path = path.trim_start_matches('/');
-    if path == "api"
-        || path.starts_with("api/")
-        || path == "ws"
-        || path.starts_with("ws/")
-        || path.split('/').any(|segment| segment == "..")
-    {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    match WEB_DIST.get_file(path) {
-        Some(file) => serve_embedded(path, file),
-        None => serve_index(),
-    }
+async fn index() -> Html<&'static str> {
+    Html(include_str!("../../../web/index.html"))
 }
 async fn pair(State(s): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     let web = pairing_url(&s, &headers);
@@ -563,6 +498,47 @@ async fn pair_ios_qr(State(s): State<AppState>, headers: HeaderMap) -> impl Into
     }
 }
 
+async fn styles() -> impl IntoResponse {
+    (
+        [("content-type", "text/css; charset=utf-8")],
+        include_str!("../../../web/styles.css"),
+    )
+        .into_response()
+}
+async fn app_script() -> impl IntoResponse {
+    (
+        [
+            ("content-type", "text/javascript; charset=utf-8"),
+            ("cache-control", "no-store"),
+        ],
+        include_str!("../../../web/app.js"),
+    )
+        .into_response()
+}
+async fn manifest() -> impl IntoResponse {
+    (
+        [("content-type", "application/manifest+json")],
+        include_str!("../../../web/manifest.webmanifest"),
+    )
+        .into_response()
+}
+async fn icon() -> impl IntoResponse {
+    (
+        [("content-type", "image/svg+xml")],
+        include_str!("../../../web/icon.svg"),
+    )
+        .into_response()
+}
+async fn service_worker() -> impl IntoResponse {
+    (
+        [
+            ("content-type", "text/javascript; charset=utf-8"),
+            ("cache-control", "no-store"),
+        ],
+        include_str!("../../../web/sw.js"),
+    )
+        .into_response()
+}
 async fn status(State(s): State<AppState>) -> impl IntoResponse {
     let mode = read_mode(&s.mode);
     let mut format = s
@@ -817,24 +793,7 @@ async fn negotiate(
 
 #[cfg(test)]
 mod tests {
-    use super::{content_type, host_name, valid_host};
-
-    #[test]
-    fn dist_content_types_follow_the_file_extension() {
-        assert!(content_type("index.html").starts_with("text/html"));
-        assert!(content_type("sw.js").starts_with("text/javascript"));
-        assert!(content_type("assets/app.css").starts_with("text/css"));
-        assert_eq!(content_type("icon.svg"), "image/svg+xml");
-        assert_eq!(
-            content_type("manifest.webmanifest"),
-            "application/manifest+json"
-        );
-        assert_eq!(content_type("data.json"), "application/json");
-        assert_eq!(content_type("favicon.ico"), "image/x-icon");
-        assert_eq!(content_type("app.wasm"), "application/wasm");
-        assert_eq!(content_type("blob.bin"), "application/octet-stream");
-        assert_eq!(content_type("no-extension"), "application/octet-stream");
-    }
+    use super::{host_name, valid_host};
 
     #[test]
     fn host_validation_allows_dns_ipv4_and_ipv6_literals() {

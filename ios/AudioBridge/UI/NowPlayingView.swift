@@ -40,6 +40,7 @@ private struct NowPlayingContent: View {
                     header
                     statusCard
                     metricsCard
+                    diagnosticsCard
                     controlsCard
                     if let detail = metrics.state.detail {
                         Text(detail)
@@ -125,6 +126,53 @@ private struct NowPlayingContent: View {
                 HStack(spacing: 16) {
                     ABMetric(label: "NACK", value: metrics.nackEnabled ? "on" : "off")
                     ABMetric(label: "FEC", value: metrics.fecEnabled ? "on" : "off")
+                }
+            }
+        }
+    }
+
+    private var diagnosticsCard: some View {
+        ABCard {
+            VStack(spacing: 18) {
+                ABKicker(text: "Diagnostics")
+                HStack(spacing: 16) {
+                    ABMetric(label: "Sent", value: "\(metrics.packetsSent)")
+                    ABMetric(label: "HELLO sent", value: "\(metrics.helloSent)")
+                }
+                ABDivider()
+                HStack(spacing: 16) {
+                    ABMetric(label: "Received", value: "\(metrics.packetsReceived)")
+                    ABMetric(label: "CHALLENGE rx", value: "\(metrics.challengeReceived)")
+                }
+                ABDivider()
+                HStack(spacing: 16) {
+                    ABMetric(label: "AUTH sent", value: "\(metrics.authSent)")
+                    ABMetric(label: "Dropped", value: "\(metrics.packetsDropped)")
+                }
+                ABDivider()
+                HStack(spacing: 16) {
+                    ABMetric(label: "Send failures", value: "\(metrics.sendFailures)")
+                    ABMetric(label: "Handshake", value: metrics.handshakeState)
+                }
+                ABDivider()
+                HStack(spacing: 16) {
+                    ABMetric(label: "Path", value: metrics.pathStatus.isEmpty ? "—" : metrics.pathStatus)
+                    ABMetric(label: "ERROR pkts", value: "\(metrics.errorPacketsReceived)")
+                }
+                ABDivider()
+                ABMetric(label: "Endpoint",
+                         value: metrics.endpoint.isEmpty ? session.bridge.endpointLabel : metrics.endpoint)
+                if let lastError = metrics.lastError {
+                    Text(lastError)
+                        .font(.system(size: 12))
+                        .foregroundStyle(ABTheme.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if !metrics.state.isLive {
+                    Text("Sent counts packets the OS accepted. If HELLO rises but CHALLENGE stays at 0, check the bridge address/port and allow Local Network access for LiveContainer in Settings.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(ABTheme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }

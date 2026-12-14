@@ -9,6 +9,7 @@ mod pairing;
 mod pump;
 mod rate_limit;
 mod sources;
+mod stream;
 mod token;
 mod transport;
 
@@ -50,6 +51,7 @@ struct AppState {
     client_names: Arc<RwLock<HashMap<u64, String>>>,
     events: broadcast::Sender<String>,
     tracks: Arc<RwLock<HashMap<u64, AudioTrack>>>,
+    wav_tap: stream::PcmTap,
     capture: Arc<Option<Arc<capture::CaptureEngine>>>,
     volume: Arc<RwLock<f32>>,
     metrics: Arc<metrics::PipelineMetrics>,
@@ -129,6 +131,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let (events, _) = broadcast::channel(32);
+    let wav_tap = stream::channel();
     let capture = capture::CaptureEngine::start(config.source_node)
         .ok()
         .map(Arc::new);
@@ -159,6 +162,7 @@ async fn main() -> Result<()> {
         client_names: Arc::new(RwLock::new(HashMap::new())),
         events,
         tracks: Arc::new(RwLock::new(HashMap::new())),
+        wav_tap,
         capture: Arc::new(capture),
         volume: Arc::new(RwLock::new(1.0)),
         metrics: Arc::new(metrics::PipelineMetrics::new()),
@@ -229,6 +233,7 @@ async fn main() -> Result<()> {
             Arc::clone(&state.tracks),
             Arc::clone(&state.metrics),
             abp_sink,
+            state.wav_tap.clone(),
         );
     } else {
         drop(abp_sink);
@@ -247,6 +252,7 @@ async fn main() -> Result<()> {
         .route("/api/status", get(status))
         .route("/api/metrics", get(metrics))
         .route("/api/diagnostics/tone.wav", get(tone))
+        .route("/stream.wav", get(stream_wav))
         .route("/api/sources", get(source_list))
         .route("/api/settings", post(settings))
         .route("/api/volume", post(volume))
@@ -478,7 +484,10 @@ async fn styles() -> impl IntoResponse {
 }
 async fn app_script() -> impl IntoResponse {
     (
-        [("content-type", "text/javascript; charset=utf-8")],
+        [
+            ("content-type", "text/javascript; charset=utf-8"),
+            ("cache-control", "no-store"),
+        ],
         include_str!("../../../web/app.js"),
     )
         .into_response()
@@ -499,7 +508,10 @@ async fn icon() -> impl IntoResponse {
 }
 async fn service_worker() -> impl IntoResponse {
     (
-        [("content-type", "text/javascript; charset=utf-8")],
+        [
+            ("content-type", "text/javascript; charset=utf-8"),
+            ("cache-control", "no-store"),
+        ],
         include_str!("../../../web/sw.js"),
     )
         .into_response()
@@ -592,6 +604,24 @@ async fn tone(query: Query<HashMap<String, String>>) -> impl IntoResponse {
             .into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
     }
+}
+
+/// Endless WAV stream for the web receiver. iOS Safari suspends Web Audio in a
+/// backgrounded tab, but a media element playing an HTTP stream keeps running.
+/// A `Range` header is deliberately ignored (full 200 stream from the live
+/// edge); the response advertises `Accept-Ranges: none`.
+async fn stream_wav(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if headers.contains_key(header::RANGE) {
+        tracing::debug!("stream.wav range request ignored; serving live stream");
+    }
+    if s.capture.as_ref().is_none() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "system audio capture is unavailable",
+        )
+            .into_response();
+    }
+    stream::response(&s.wav_tap)
 }
 #[derive(Deserialize)]
 struct Volume {

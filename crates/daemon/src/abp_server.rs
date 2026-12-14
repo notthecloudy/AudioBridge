@@ -36,6 +36,8 @@ const LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const LIMIT_BLOCK: Duration = Duration::from_secs(60);
 const RECEIVE_BUFFER: usize = 2048;
 const MAX_TRACKED_IPS: usize = 4096;
+/// Minimum spacing between throttled drop/send-error log lines.
+const DROP_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Everything the UDP server needs from the daemon.
 pub struct AbpContext {
@@ -70,6 +72,7 @@ struct Server {
     auth_limiter: RateLimiter,
     error_times: Mutex<HashMap<IpAddr, Instant>>,
     fallback_session_id: u32,
+    last_drop_log: Option<Instant>,
 }
 
 /// Run the ABP server until the task is cancelled.
@@ -97,6 +100,7 @@ pub async fn serve(socket: UdpSocket, ctx: AbpContext) -> anyhow::Result<()> {
         auth_limiter: RateLimiter::with_limits(AUTH_LIMIT, LIMIT_WINDOW, LIMIT_BLOCK),
         error_times: Mutex::new(HashMap::new()),
         fallback_session_id: 0,
+        last_drop_log: None,
     };
     let mut buffer = vec![0u8; RECEIVE_BUFFER];
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -123,12 +127,33 @@ pub async fn serve(socket: UdpSocket, ctx: AbpContext) -> anyhow::Result<()> {
 
 impl Server {
     async fn handle_datagram(&mut self, socket: &UdpSocket, data: &[u8], addr: SocketAddr) {
-        let Ok(header) = Header::parse(data, Direction::ClientToServer) else {
-            return;
+        self.metrics.datagram_received();
+        let header = match Header::parse(data, Direction::ClientToServer) {
+            Ok(header) => header,
+            Err(error) => {
+                // Diagnostic peek only (kind byte), not validation: a HELLO
+                // that fails header/payload checks still counts as received
+                // and as a parse drop, so "no datagrams" stays distinguishable
+                // from "HELLO arrived malformed".
+                if looks_like_hello(data) {
+                    self.metrics.hello_received();
+                    self.metrics.hello_dropped_parse();
+                    self.log_throttled_drop("hello_parse", addr, data.len(), &error.to_string());
+                }
+                return;
+            }
         };
         match header.kind {
             Kind::Hello => {
+                self.metrics.hello_received();
                 if header.session != 0 || header.seq != 0 || header.timestamp != 0 {
+                    self.metrics.hello_dropped_parse();
+                    self.log_throttled_drop(
+                        "hello_parse",
+                        addr,
+                        data.len(),
+                        "nonzero HELLO header field",
+                    );
                     return;
                 }
                 self.on_hello(socket, data, addr).await;
@@ -151,9 +176,13 @@ impl Server {
 
     async fn on_hello(&mut self, socket: &UdpSocket, data: &[u8], addr: SocketAddr) {
         if !self.allow_hello(addr.ip()) {
+            self.metrics.hello_dropped_limit();
+            self.log_throttled_drop("hello_limit", addr, data.len(), "HELLO rate limited");
             return;
         }
         let Some(hello) = Hello::decode(&data[HEADER_LEN..]) else {
+            self.metrics.hello_dropped_parse();
+            self.log_throttled_drop("hello_parse", addr, data.len(), "HELLO decode failed");
             return;
         };
         let now = mono_now_us();
@@ -167,8 +196,30 @@ impl Server {
             HelloOutcome::Challenge(datagram) => {
                 self.send_datagram(socket, addr, &datagram).await;
             }
-            HelloOutcome::Error(error) => self.send_error(socket, addr, error).await,
-            HelloOutcome::Dropped => {}
+            HelloOutcome::Error(error) => {
+                if error.code == codes::NO_CAPACITY {
+                    self.metrics.hello_dropped_capacity();
+                    self.log_throttled_drop(
+                        "hello_capacity",
+                        addr,
+                        data.len(),
+                        "handshake capacity exhausted",
+                    );
+                } else {
+                    self.metrics.hello_dropped_other();
+                    self.log_throttled_drop(
+                        "hello_error",
+                        addr,
+                        data.len(),
+                        &format!("HELLO rejected with error code {:#06x}", error.code),
+                    );
+                }
+                self.send_error(socket, addr, error).await;
+            }
+            HelloOutcome::Dropped => {
+                self.metrics.hello_dropped_other();
+                self.log_throttled_drop("hello_other", addr, data.len(), "handshake dropped HELLO");
+            }
         }
     }
 
@@ -295,8 +346,14 @@ impl Server {
                         crypto::seal(&session.keys.ctrl_s2c, &control_header, &payload)
                     {
                         match socket.send_to(&datagram, addr).await {
-                            Ok(_) => self.metrics.packet_sent(datagram.len()),
-                            Err(error) => self.metrics.last_error(&format!("send failed: {error}")),
+                            Ok(_) => {
+                                self.metrics.packet_sent(datagram.len());
+                                self.metrics.reply_sent();
+                            }
+                            Err(error) => {
+                                self.metrics.send_failed();
+                                self.metrics.last_error(&format!("send failed: {error}"))
+                            }
                         }
                     }
                 }
@@ -309,8 +366,12 @@ impl Server {
                     for seq in nack.seqs {
                         if let Some(datagram) = session.retransmit(seq) {
                             match socket.send_to(datagram, addr).await {
-                                Ok(_) => self.metrics.packet_sent(datagram.len()),
+                                Ok(_) => {
+                                    self.metrics.packet_sent(datagram.len());
+                                    self.metrics.reply_sent();
+                                }
                                 Err(error) => {
+                                    self.metrics.send_failed();
                                     self.metrics.last_error(&format!("send failed: {error}"))
                                 }
                             }
@@ -421,14 +482,44 @@ impl Server {
         }
     }
 
-    async fn send_datagram(&self, socket: &UdpSocket, addr: SocketAddr, datagram: &[u8]) {
+    async fn send_datagram(&mut self, socket: &UdpSocket, addr: SocketAddr, datagram: &[u8]) {
         match socket.send_to(datagram, addr).await {
-            Ok(_) => self.metrics.packet_sent(datagram.len()),
+            Ok(_) => {
+                self.metrics.packet_sent(datagram.len());
+                self.metrics.reply_sent();
+            }
             Err(error) => {
-                tracing::debug!(%error, "ABP send failed");
+                self.metrics.send_failed();
                 self.metrics.last_error(&format!("send failed: {error}"));
+                self.log_throttled_drop("send_error", addr, datagram.len(), &error.to_string());
             }
         }
+    }
+
+    /// Log an unexpected drop at most once per `DROP_LOG_INTERVAL`, with the
+    /// receive counters so one line shows whether HELLOs arrive at all.
+    fn log_throttled_drop(&mut self, reason: &str, addr: SocketAddr, len: usize, detail: &str) {
+        let now = Instant::now();
+        if !drop_log_due(self.last_drop_log, now) {
+            return;
+        }
+        self.last_drop_log = Some(now);
+        let snapshot = self.metrics.snapshot();
+        tracing::warn!(
+            %addr,
+            len,
+            reason,
+            detail,
+            datagrams_received = snapshot.datagrams_received,
+            hellos_received = snapshot.hellos_received,
+            hellos_dropped_parse = snapshot.hellos_dropped_parse,
+            hellos_dropped_limit = snapshot.hellos_dropped_limit,
+            hellos_dropped_capacity = snapshot.hellos_dropped_capacity,
+            hellos_dropped_other = snapshot.hellos_dropped_other,
+            replies_sent = snapshot.replies_sent,
+            send_errors = snapshot.send_errors,
+            "ABP datagram dropped or send failed"
+        );
     }
 
     async fn send_error(
@@ -531,6 +622,19 @@ impl Server {
     }
 }
 
+/// Diagnostic only: byte 3 is the HELLO kind (§1.2). Never used to accept a
+/// packet; lets parse-failed HELLO attempts show up in the counters.
+fn looks_like_hello(data: &[u8]) -> bool {
+    data.get(3) == Some(&Kind::Hello.as_u8())
+}
+
+fn drop_log_due(last: Option<Instant>, now: Instant) -> bool {
+    match last {
+        None => true,
+        Some(last) => now.duration_since(last) >= DROP_LOG_INTERVAL,
+    }
+}
+
 fn read_mode(mode: &RwLock<LatencyMode>) -> LatencyMode {
     *mode.read().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -550,8 +654,41 @@ fn mode_code(mode: LatencyMode) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::accept_ts_base;
+    use super::*;
     use audiobridge_abp::packet;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn test_server() -> Server {
+        Server {
+            handshake: ServerHandshake::new([1u8; 32]),
+            sessions: HashMap::new(),
+            mode: Arc::new(RwLock::new(LatencyMode::Balanced)),
+            secure: false,
+            origin_us: Arc::new(AtomicU64::new(0)),
+            generation: Arc::new(AtomicU64::new(0)),
+            clients: Arc::new(AtomicU64::new(0)),
+            metrics: Arc::new(AbpMetrics::new()),
+            hello_limiter: RateLimiter::with_limits(HELLO_LIMIT, LIMIT_WINDOW, LIMIT_BLOCK),
+            auth_limiter: RateLimiter::with_limits(AUTH_LIMIT, LIMIT_WINDOW, LIMIT_BLOCK),
+            error_times: Mutex::new(HashMap::new()),
+            fallback_session_id: 0,
+            last_drop_log: None,
+        }
+    }
+
+    fn hello_datagram() -> Vec<u8> {
+        Hello {
+            client_nonce: [7u8; 16],
+            t0_us: 1_000_000,
+            proto_min: 1,
+            proto_max: 1,
+            mode: 1,
+            flags: 3,
+            name: "iPhone".to_owned(),
+        }
+        .datagram()
+        .expect("valid HELLO")
+    }
 
     #[test]
     fn accept_ts_base_rounds_from_the_capture_origin() {
@@ -565,5 +702,74 @@ mod tests {
         assert_eq!(packet::wire_timestamp(500, ts_base), Some(0));
         assert_eq!(packet::wire_timestamp(980, ts_base), Some(480));
         assert_eq!(packet::wire_timestamp(499, ts_base), None);
+    }
+
+    #[test]
+    fn first_hello_is_allowed_and_the_eleventh_is_rate_limited() {
+        let mut server = test_server();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        for _ in 0..10 {
+            assert!(server.allow_hello(ip));
+        }
+        assert!(!server.allow_hello(ip));
+        assert!(!server.allow_hello(ip));
+    }
+
+    #[test]
+    fn hello_peek_and_drop_throttle_are_bounded() {
+        assert!(looks_like_hello(&hello_datagram()));
+        let mut auth = hello_datagram();
+        auth[3] = Kind::Auth.as_u8();
+        assert!(!looks_like_hello(&auth));
+        assert!(!looks_like_hello(&[]));
+        assert!(!looks_like_hello(&[0xab, 0x50, 1]));
+
+        let now = Instant::now();
+        assert!(drop_log_due(None, now));
+        assert!(!drop_log_due(Some(now), now));
+        assert!(!drop_log_due(Some(now), now + Duration::from_secs(4)));
+        assert!(drop_log_due(Some(now), now + DROP_LOG_INTERVAL));
+    }
+
+    #[tokio::test]
+    async fn loopback_hello_replies_and_counts_parse_drops() {
+        let mut server = test_server();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("server socket");
+        let client = UdpSocket::bind("127.0.0.1:0").await.expect("client socket");
+        let client_addr = client.local_addr().expect("client addr");
+
+        server
+            .handle_datagram(&socket, &hello_datagram(), client_addr)
+            .await;
+        let mut buffer = [0u8; 2048];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buffer))
+            .await
+            .expect("CHALLENGE arrives")
+            .expect("recv CHALLENGE");
+        let header =
+            Header::parse(&buffer[..len], Direction::ServerToClient).expect("CHALLENGE header");
+        assert_eq!(header.kind, Kind::Challenge);
+
+        // Truncated HELLO: parse fails, but the attempt must still count.
+        let mut truncated = hello_datagram();
+        truncated.pop();
+        server
+            .handle_datagram(&socket, &truncated, client_addr)
+            .await;
+
+        // Non-HELLO junk counts as a datagram only.
+        server
+            .handle_datagram(&socket, &[0u8; 40], client_addr)
+            .await;
+
+        let snapshot = server.metrics.snapshot();
+        assert_eq!(snapshot.datagrams_received, 3);
+        assert_eq!(snapshot.hellos_received, 2);
+        assert_eq!(snapshot.hellos_dropped_parse, 1);
+        assert_eq!(snapshot.hellos_dropped_limit, 0);
+        assert_eq!(snapshot.hellos_dropped_capacity, 0);
+        assert_eq!(snapshot.hellos_dropped_other, 0);
+        assert_eq!(snapshot.replies_sent, 1);
+        assert_eq!(snapshot.send_errors, 0);
     }
 }

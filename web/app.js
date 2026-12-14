@@ -6,6 +6,7 @@ const hint = document.querySelector('#hint');
 const visualizer = document.querySelector('.visualizer');
 const volume = document.querySelector('#volume');
 const volumeValue = document.querySelector('#volume-value');
+const backgroundToggle = document.querySelector('#background-audio');
 const bass = document.querySelector('#bass');
 const profileBadge = document.querySelector('#profile-badge');
 const presets = [...document.querySelectorAll('[data-mode]')];
@@ -26,6 +27,10 @@ let limiter = null;
 let mediaSource = null;
 let receiver = null;
 let elementOnly = false;
+let backgroundAudio = false;
+let backgroundAudioBusy = false;
+let backgroundAbort = null;
+let backgroundWatchdog = null;
 let playbackStream = null;
 let reconnectTimer = null;
 let metricsTimer = null;
@@ -58,7 +63,7 @@ const setVolume = (value) => {
   const level = Number(value);
   volume.value = String(level);
   volumeValue.textContent = `${Math.round(level * 100)}%`;
-  if (elementOnly && audio) audio.volume = level;
+  if ((elementOnly || backgroundAudio) && audio) audio.volume = level;
   if (gainNode && audioContext) gainNode.gain.setTargetAtTime(level, audioContext.currentTime, .025);
 };
 
@@ -73,15 +78,18 @@ function cleanup() {
   if (bassFilter) { bassFilter.disconnect(); bassFilter = null; }
   if (limiter) { limiter.disconnect(); limiter = null; }
   receiver = null;
+  if (backgroundAbort) { backgroundAbort.abort(); backgroundAbort = null; }
+  if (backgroundWatchdog) { clearTimeout(backgroundWatchdog); backgroundWatchdog = null; }
+  backgroundAudio = false;
   // Discard the element so the next connection starts with a fresh media-session sink.
-  if (audio) { audio.pause(); audio.srcObject = null; audio = null; }
+  if (audio) { audio.pause(); audio.srcObject = null; audio.src = ''; audio = null; }
   elementOnly = false;
   playbackStream = null;
   visualizer.classList.remove('live');
 }
 
 function scheduleReconnect() {
-  if (reconnectTimer || !token) return;
+  if (backgroundAudio || reconnectTimer || !token) return;
   const delay = Math.min(15000, 1000 * 2 ** attempts++);
   setState(`Reconnecting in ${Math.ceil(delay / 1000)}s…`);
   reconnectTimer = setTimeout(() => { reconnectTimer = null; cleanup(); open(); }, delay);
@@ -154,6 +162,7 @@ async function prepareAudio(stream) {
       mediaSource = null;
       audio.muted = false;
       audio.volume = Number(volume.value);
+    if (!audio.parentNode) document.body.appendChild(audio);
     }
     if (mediaSource) {
       bassFilter = audioContext.createBiquadFilter();
@@ -191,6 +200,131 @@ async function primePlayback() {
   }
 }
 
+async function enableBackgroundAudio() {
+  if (backgroundAudio || backgroundAudioBusy) return;
+  if (!token) {
+    hint.textContent = 'Pair the bridge before enabling background audio.';
+    backgroundToggle.checked = false;
+    localStorage.setItem('audiobridge-background', '0');
+    return;
+  }
+  backgroundAudioBusy = true;
+  try {
+    // Tear down the WebRTC path (peer connection, socket, audio graph).
+    cleanup();
+    backgroundAudio = true;
+    localStorage.setItem('audiobridge-background', '1');
+    backgroundToggle.checked = true;
+
+    const el = new Audio();
+    audio = el;
+    const abort = new AbortController();
+    backgroundAbort = abort;
+    el.playsInline = true;
+    el.preload = 'auto';
+    el.autoplay = false;
+    el.muted = false;
+    el.volume = Number(volume.value);
+    // Append to the DOM before setting src: iOS will not start loading a
+    // detached media element, and setting src starts the load immediately.
+    document.body.appendChild(el);
+
+    let playing = false;
+    const describe = () => `code=${el.error?.code ?? 'none'}${el.error?.message ? ` (${el.error.message})` : ''} ready=${el.readyState} net=${el.networkState} paused=${el.paused}`;
+    const fail = (message) => {
+      abort.abort();
+      if (backgroundWatchdog) { clearTimeout(backgroundWatchdog); backgroundWatchdog = null; }
+      console.error('AudioBridge background audio failed:', describe());
+      hint.textContent = message;
+      setState('Connection error');
+      try { el.pause(); el.removeAttribute('src'); el.load(); } catch {}
+      el.remove();
+      if (audio === el) audio = null;
+      backgroundAudio = false;
+      localStorage.setItem('audiobridge-background', '0');
+      backgroundToggle.checked = false;
+    };
+
+    el.addEventListener('playing', () => {
+      playing = true;
+      if (backgroundWatchdog) { clearTimeout(backgroundWatchdog); backgroundWatchdog = null; }
+    }, { signal: abort.signal });
+    // iOS sometimes leaves the element paused at canplay despite play().
+    el.addEventListener('canplay', () => {
+      if (audio === el && el.paused) el.play().catch((error) => console.warn('AudioBridge background audio canplay play() retry failed:', error));
+    }, { signal: abort.signal });
+    el.addEventListener('error', () => {
+      if (audio !== el || !backgroundAudio) return;
+      console.error('AudioBridge background audio error event:', describe());
+      // A stream that is actually playing survives a transient error event
+      // on iOS (e.g. a range retry); only tear down when playback is down.
+      if (playing && !el.paused && el.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+        hint.textContent = `Background audio error (${describe()}); still playing.`;
+        return;
+      }
+      fail(`Background audio stream failed (${describe()}). Tap to retry.`);
+    }, { signal: abort.signal });
+
+    el.src = `/stream.wav?token=${encodeURIComponent(token)}`;
+
+    // No playing/error within 10s means the stream stalled silently; fail
+    // with diagnostics instead of leaving play() pending forever.
+    backgroundWatchdog = setTimeout(() => {
+      backgroundWatchdog = null;
+      if (audio !== el || !backgroundAudio || playing) return;
+      fail(`Background audio stalled (${describe()}). Tap to retry.`);
+    }, 10000);
+
+    try {
+      await el.play();
+    } catch (error) {
+      console.error('AudioBridge background audio play() failed:', error, describe());
+      if (audio !== el || !backgroundAudio) return; // already torn down; keep first hint
+      if (!(!el.paused && el.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA)) {
+        fail(`Could not start background audio (${error?.name ?? 'Error'}: ${error?.message ?? error}; ${describe()}). Tap to retry.`);
+        return;
+      }
+      // play() rejected (interrupted) but the element is playing; keep it.
+    }
+    if (audio !== el || !backgroundAudio) return;
+
+    setState('Background audio', true);
+    connectText.textContent = 'Connect';
+    hint.textContent = 'Background audio keeps playing when this tab is backgrounded.';
+  } finally {
+    backgroundAudioBusy = false;
+  }
+}
+
+async function disableBackgroundAudio() {
+  if (backgroundAudioBusy) return;
+  if (!backgroundAudio) {
+    localStorage.setItem('audiobridge-background', '0');
+    backgroundToggle.checked = false;
+    return;
+  }
+  backgroundAudioBusy = true;
+  try {
+    if (backgroundAbort) { backgroundAbort.abort(); backgroundAbort = null; }
+    if (backgroundWatchdog) { clearTimeout(backgroundWatchdog); backgroundWatchdog = null; }
+    if (audio) {
+      const el = audio;
+      audio = null;
+      try { el.pause(); el.removeAttribute('src'); el.load(); } catch {}
+      el.remove();
+    }
+    backgroundAudio = false;
+    localStorage.setItem('audiobridge-background', '0');
+    backgroundToggle.checked = false;
+
+    // Restore the muted media-session sink and re-establish WebRTC.
+    await primePlayback();
+    if (token) open();
+  } finally {
+    backgroundAudioBusy = false;
+  }
+}
+
 function updateMediaSession() {
   if (!('mediaSession' in navigator)) return;
   navigator.mediaSession.metadata = new MediaMetadata({ title: 'AudioBridge', artist: 'Local audio receiver', album: 'AudioBridge' });
@@ -225,6 +359,7 @@ async function negotiate(message) {
 }
 
 function open() {
+  if (backgroundAudio) return;
   if (!token) {
     setState('Pairing needed');
     hint.textContent = 'Open the pairing link from the bridge log, including its token.';
@@ -292,6 +427,17 @@ connect.onclick = async () => {
   open();
 };
 volume.oninput = () => { setVolume(volume.value); send({ type: 'volume', value: Number(volume.value) }); };
+backgroundToggle.checked = localStorage.getItem('audiobridge-background') === '1';
+backgroundToggle.addEventListener('change', async () => {
+  if (backgroundToggle.checked) {
+    localStorage.setItem('audiobridge-background', '1');
+    await enableBackgroundAudio();
+    if (!backgroundAudio) backgroundToggle.checked = false;
+  } else {
+    localStorage.setItem('audiobridge-background', '0');
+    await disableBackgroundAudio();
+  }
+});
 bass.oninput = () => { if (bassFilter) bassFilter.gain.value = Number(bass.value); };
 presets.forEach((button) => button.addEventListener('click', async () => {
   const mode = button.dataset.mode;

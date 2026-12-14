@@ -97,6 +97,14 @@ pub struct AbpMetrics {
     nacks_received: AtomicU64,
     retransmits: AtomicU64,
     dropped_frames: AtomicU64,
+    datagrams_received: AtomicU64,
+    hellos_received: AtomicU64,
+    hellos_dropped_parse: AtomicU64,
+    hellos_dropped_limit: AtomicU64,
+    hellos_dropped_capacity: AtomicU64,
+    hellos_dropped_other: AtomicU64,
+    replies_sent: AtomicU64,
+    send_errors: AtomicU64,
     last_error: Mutex<Option<String>>,
 }
 
@@ -110,6 +118,14 @@ pub struct AbpSnapshot {
     pub nacks_received: u64,
     pub retransmits: u64,
     pub dropped_frames: u64,
+    pub datagrams_received: u64,
+    pub hellos_received: u64,
+    pub hellos_dropped_parse: u64,
+    pub hellos_dropped_limit: u64,
+    pub hellos_dropped_capacity: u64,
+    pub hellos_dropped_other: u64,
+    pub replies_sent: u64,
+    pub send_errors: u64,
     pub last_error: Option<String>,
 }
 
@@ -147,6 +163,40 @@ impl AbpMetrics {
         self.dropped_frames.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn datagram_received(&self) {
+        self.datagrams_received.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn hello_received(&self) {
+        self.hellos_received.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn hello_dropped_parse(&self) {
+        self.hellos_dropped_parse.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn hello_dropped_limit(&self) {
+        self.hellos_dropped_limit.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn hello_dropped_capacity(&self) {
+        self.hellos_dropped_capacity.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn hello_dropped_other(&self) {
+        self.hellos_dropped_other.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One successful response datagram (CHALLENGE/ACCEPT/ERROR replies and
+    /// control replies to a received datagram). Audio fanout is not a reply.
+    pub fn reply_sent(&self) {
+        self.replies_sent.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn send_failed(&self) {
+        self.send_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn last_error(&self, message: &str) {
         if let Ok(mut last) = self.last_error.lock() {
             *last = Some(message.to_owned());
@@ -163,6 +213,14 @@ impl AbpMetrics {
             nacks_received: self.nacks_received.load(Ordering::Relaxed),
             retransmits: self.retransmits.load(Ordering::Relaxed),
             dropped_frames: self.dropped_frames.load(Ordering::Relaxed),
+            datagrams_received: self.datagrams_received.load(Ordering::Relaxed),
+            hellos_received: self.hellos_received.load(Ordering::Relaxed),
+            hellos_dropped_parse: self.hellos_dropped_parse.load(Ordering::Relaxed),
+            hellos_dropped_limit: self.hellos_dropped_limit.load(Ordering::Relaxed),
+            hellos_dropped_capacity: self.hellos_dropped_capacity.load(Ordering::Relaxed),
+            hellos_dropped_other: self.hellos_dropped_other.load(Ordering::Relaxed),
+            replies_sent: self.replies_sent.load(Ordering::Relaxed),
+            send_errors: self.send_errors.load(Ordering::Relaxed),
             last_error: self.last_error.lock().ok().and_then(|last| last.clone()),
         }
     }
@@ -201,6 +259,14 @@ mod tests {
         metrics.nack();
         metrics.retransmits(3);
         metrics.dropped_frame();
+        metrics.datagram_received();
+        metrics.hello_received();
+        metrics.hello_dropped_parse();
+        metrics.hello_dropped_limit();
+        metrics.hello_dropped_capacity();
+        metrics.hello_dropped_other();
+        metrics.reply_sent();
+        metrics.send_failed();
         metrics.last_error("boom");
         let snapshot = metrics.snapshot();
         assert_eq!(snapshot.sessions, 2);
@@ -211,6 +277,14 @@ mod tests {
         assert_eq!(snapshot.nacks_received, 1);
         assert_eq!(snapshot.retransmits, 3);
         assert_eq!(snapshot.dropped_frames, 1);
+        assert_eq!(snapshot.datagrams_received, 1);
+        assert_eq!(snapshot.hellos_received, 1);
+        assert_eq!(snapshot.hellos_dropped_parse, 1);
+        assert_eq!(snapshot.hellos_dropped_limit, 1);
+        assert_eq!(snapshot.hellos_dropped_capacity, 1);
+        assert_eq!(snapshot.hellos_dropped_other, 1);
+        assert_eq!(snapshot.replies_sent, 1);
+        assert_eq!(snapshot.send_errors, 1);
         assert_eq!(snapshot.last_error.as_deref(), Some("boom"));
     }
 }

@@ -130,4 +130,85 @@ final class HandshakeTests: XCTestCase {
         XCTAssertEqual(handshake.state, .failed)
         XCTAssertEqual(failure, .authFailed)
     }
+
+    func testStartWhileHelloSentResendsHello() {
+        let queue = DispatchQueue(label: "dev.audiobridge.tests.handshake")
+        var sent: [Data] = []
+        let handshake = ABPHandshake(
+            queue: queue,
+            send: { sent.append($0) },
+            now: { Vectors.t0 },
+            nonceGenerator: { Vectors.clientNonce },
+            onEstablished: { _, _, _ in },
+            onFailed: { _ in }
+        )
+        handshake.start(token: Vectors.token, name: "iPhone", mode: 1)
+        XCTAssertEqual(sent.count, 1)
+
+        // Late duplicate `.ready` after the retransmit chain died.
+        handshake.start(token: Vectors.token, name: "iPhone", mode: 1)
+        XCTAssertEqual(handshake.state, .helloSent)
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertEqual(ABPDatagram.parse(sent[1], direction: .clientToServer)?.header.kind, .hello)
+
+        handshake.handle(datagram: Vectors.serverDatagram(Vectors.challengeHex),
+                         receivedAtUS: Vectors.t3)
+        XCTAssertEqual(handshake.state, .authSent)
+    }
+
+    func testStartWhileAuthSentIsIgnored() {
+        let queue = DispatchQueue(label: "dev.audiobridge.tests.handshake")
+        var sent: [Data] = []
+        let handshake = ABPHandshake(
+            queue: queue,
+            send: { sent.append($0) },
+            now: { Vectors.t0 },
+            nonceGenerator: { Vectors.clientNonce },
+            onEstablished: { _, _, _ in },
+            onFailed: { _ in }
+        )
+        handshake.start(token: Vectors.token, name: "iPhone", mode: 1)
+        handshake.handle(datagram: Vectors.serverDatagram(Vectors.challengeHex),
+                         receivedAtUS: Vectors.t3)
+        XCTAssertEqual(sent.count, 2)
+
+        handshake.start(token: Vectors.token, name: "iPhone", mode: 1)
+        XCTAssertEqual(handshake.state, .authSent)
+        XCTAssertEqual(sent.count, 2)
+    }
+
+    func testStartAfterFailureRestarts() {
+        let queue = DispatchQueue(label: "dev.audiobridge.tests.handshake")
+        var sent: [Data] = []
+        var failure: ABPHandshakeFailure?
+        let handshake = ABPHandshake(
+            queue: queue,
+            send: { sent.append($0) },
+            now: { Vectors.t0 },
+            nonceGenerator: { Vectors.clientNonce },
+            onEstablished: { _, _, _ in },
+            onFailed: { failure = $0 }
+        )
+        handshake.start(token: Vectors.token, name: "iPhone", mode: 1)
+
+        var payload = Data()
+        payload.abpAppendUInt16BE(0x0004) // AUTH_FAILED
+        payload.append(0)
+        payload.append(1)
+        payload.append(1)
+        payload.append(Data(repeating: 0, count: 11))
+        let header = ABPHeader(kind: .error, session: 0, seq: 0, timestamp: 0,
+                               payloadLength: UInt16(payload.count))
+        let datagram = ABPDatagram.parse(header.serialized() + payload,
+                                         direction: .serverToClient)!
+        handshake.handle(datagram: datagram, receivedAtUS: Vectors.t3)
+        XCTAssertEqual(handshake.state, .failed)
+        XCTAssertEqual(failure, .authFailed)
+
+        handshake.start(token: Vectors.token, name: "iPhone", mode: 1)
+        XCTAssertEqual(handshake.state, .helloSent)
+        handshake.handle(datagram: Vectors.serverDatagram(Vectors.challengeHex),
+                         receivedAtUS: Vectors.t3)
+        XCTAssertEqual(handshake.state, .authSent)
+    }
 }

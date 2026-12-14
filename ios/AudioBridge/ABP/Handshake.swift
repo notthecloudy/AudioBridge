@@ -128,6 +128,16 @@ final class ABPHandshake {
     // MARK: - Lifecycle
 
     func start(token: Data, name: String, mode: UInt8) {
+        if state == .helloSent {
+            // Duplicate/late `.ready`: the path recovered after the first
+            // HELLOs were lost. Retransmit with the same nonce and re-arm
+            // the budget; a fresh start would also work but loses nothing.
+            stepWork?.cancel()
+            helloCount = 0
+            sendHello()
+            armBudget()
+            return
+        }
         guard state == .idle || state == .failed else { return }
 
         guard token.count == 32 else {
@@ -156,7 +166,10 @@ final class ABPHandshake {
 
         state = .helloSent
         sendHello()
+        armBudget()
+    }
 
+    private func armBudget() {
         budgetWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.finished else { return }

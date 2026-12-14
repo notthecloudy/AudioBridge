@@ -41,6 +41,21 @@ struct ABPSessionMetrics: Equatable {
     var frameMS: UInt8 = 20
     var nackEnabled = false
     var fecEnabled = false
+
+    // Diagnostics for diagnosing a stuck handshake on a real device.
+    // Counts only — never token or nonce material.
+    var packetsSent = 0
+    var packetsReceived = 0
+    var packetsDropped = 0
+    var helloSent = 0
+    var authSent = 0
+    var challengeReceived = 0
+    var errorPacketsReceived = 0
+    var sendFailures = 0
+    var endpoint = ""
+    var pathStatus = ""
+    var handshakeState = "idle"
+    var lastError: String?
 }
 
 /// The ABP/1 UDP client: connection, handshake, keepalive, NACK, BYE, replay,
@@ -94,6 +109,7 @@ final class ABPClient {
     private var desiredRunning = false
     private var isEstablished = false
     private var reconnectAttempt = 0
+    private var reconnectPending = false
     private var lastValidServerAtUS: UInt64 = 0
     private var sessionStartedAtUS: UInt64 = 0
 
@@ -151,6 +167,7 @@ final class ABPClient {
         queue.async { [weak self] in
             guard let self else { return }
             self.desiredRunning = false
+            self.reconnectPending = false
             self.reconnectWork?.cancel()
             self.reconnectWork = nil
             self.sendByeTwice()
@@ -164,8 +181,12 @@ final class ABPClient {
 
     private func openConnection() {
         guard desiredRunning else { return }
+        reconnectPending = false
         reconnectWork?.cancel()
+        reconnectWork = nil
         connection?.cancel()
+        metrics.endpoint = "\(config.host):\(config.port)"
+        metrics.pathStatus = "connecting"
 
         guard let port = NWEndpoint.Port(rawValue: config.port) else {
             updateState(.failed("Invalid port"))
@@ -194,6 +215,17 @@ final class ABPClient {
                 self.handleConnectionState(state)
             }
         }
+        connection.pathUpdateHandler = { [weak self, weak connection] path in
+            guard let self else { return }
+            self.queue.async {
+                guard let connection, connection === self.connection else { return }
+                self.metrics.pathStatus = Self.pathStatusLabel(path.status)
+                if let remote = path.remoteEndpoint {
+                    self.metrics.endpoint = "\(remote)"
+                }
+                self.publishMetrics()
+            }
+        }
         connection.start(queue: queue)
         receiveLoop(on: connection)
     }
@@ -201,14 +233,36 @@ final class ABPClient {
     private func handleConnectionState(_ state: NWConnection.State) {
         switch state {
         case .ready:
-            updateState(.handshaking)
-            handshake.start(token: config.token, name: config.name, mode: config.mode)
+            if let connection {
+                metrics.pathStatus = Self.pathStatusLabel(connection.currentPath.status)
+                if let remote = connection.currentPath.remoteEndpoint {
+                    metrics.endpoint = "\(remote)"
+                }
+            }
+            if isEstablished {
+                updateState(.live)
+            } else {
+                updateState(.handshaking)
+                handshake.start(token: config.token, name: config.name, mode: config.mode)
+            }
         case .waiting:
-            updateState(.reconnecting(attempt: max(1, reconnectAttempt),
-                                      message: "Waiting for the local network"))
+            if let connection {
+                metrics.pathStatus = Self.pathStatusLabel(connection.currentPath.status)
+            }
+            if isEstablished {
+                publishMetrics()
+            } else {
+                // Stale HELLO timers must not outlive a dead path; the next
+                // `.ready` starts a clean handshake.
+                handshake.cancel()
+                updateState(.reconnecting(attempt: max(1, reconnectAttempt),
+                                          message: "Waiting for the local network"))
+            }
         case .failed(let error):
+            let message = Self.describe(error)
+            metrics.lastError = message
             handshake.cancel()
-            scheduleReconnect(reason: error.localizedDescription)
+            scheduleReconnect(reason: message)
         case .cancelled:
             break
         case .setup, .preparing:
@@ -237,25 +291,93 @@ final class ABPClient {
 
     private func handleTransportError(_ error: NWError) {
         guard desiredRunning else { return }
-        handshake.cancel()
-        scheduleReconnect(reason: error.localizedDescription)
+        let message = Self.describe(error)
+        metrics.lastError = message
+        scheduleReconnect(reason: message)
     }
 
     private func send(_ data: Data) {
-        guard let connection else { return }
-        connection.send(content: data, completion: .contentProcessed { _ in })
+        guard let connection else {
+            if desiredRunning {
+                metrics.sendFailures += 1
+                metrics.lastError = "Send failed: no connection"
+                publishMetrics()
+            }
+            return
+        }
+        let kind = data.count > 3 ? ABPKind(rawValue: data[3]) : nil
+        connection.send(content: data, completion: .contentProcessed { [weak self] error in
+            guard let self else { return }
+            self.queue.async {
+                // Stale completions from a torn-down connection are noise.
+                guard connection === self.connection, self.desiredRunning else { return }
+                if let error {
+                    let message = Self.describe(error)
+                    self.metrics.sendFailures += 1
+                    self.metrics.lastError = "Send failed: \(message)"
+                    if self.isEstablished {
+                        // Session expiry will drive reconnect; just surface it.
+                        self.publishMetrics()
+                    } else {
+                        // No session to fall back on: fail this attempt now
+                        // instead of waiting out the handshake budget.
+                        self.scheduleReconnect(reason: "Send failed: \(message)")
+                    }
+                } else {
+                    self.metrics.packetsSent += 1
+                    if kind == .hello {
+                        self.metrics.helloSent += 1
+                    } else if kind == .auth {
+                        self.metrics.authSent += 1
+                    }
+                    if !self.isEstablished {
+                        self.publishMetrics()
+                    }
+                }
+            }
+        })
+    }
+
+    private static func describe(_ error: NWError) -> String {
+        var text = error.localizedDescription
+        if case .posix(let code) = error {
+            text += " (POSIX \(code.rawValue))"
+        }
+        return text
+    }
+
+    private static func pathStatusLabel(_ status: NWPath.Status) -> String {
+        switch status {
+        case .satisfied: return "satisfied"
+        case .unsatisfied: return "unsatisfied"
+        case .requiresConnection: return "requires connection"
+        @unknown default: return "unknown"
+        }
     }
 
     // MARK: - Datagram dispatch
 
     private func handleDatagram(_ data: Data) {
         let receivedAt = ABPClock.nowUS()
+        metrics.packetsReceived += 1
         guard let datagram = ABPDatagram.parse(data, direction: .serverToClient) else {
+            metrics.packetsDropped += 1
+            if !isEstablished {
+                publishMetrics()
+            }
             return
         }
 
         switch datagram.header.kind {
-        case .challenge, .accept, .error:
+        case .challenge:
+            metrics.challengeReceived += 1
+            handshake.handle(datagram: datagram, receivedAtUS: receivedAt)
+            publishMetrics()
+        case .error:
+            metrics.errorPacketsReceived += 1
+            handshake.handle(datagram: datagram, receivedAtUS: receivedAt)
+            publishMetrics()
+        case .accept:
             handshake.handle(datagram: datagram, receivedAtUS: receivedAt)
         case .audio:
             handleAudio(datagram, receivedAtUS: receivedAt)
@@ -298,12 +420,14 @@ final class ABPClient {
         metrics.frameMS = parameters.frameMS
         metrics.nackEnabled = parameters.nackEnabled
         metrics.fecEnabled = parameters.fecEnabled
+        metrics.lastError = nil
         updateState(.live)
         startTimers(parameters: parameters)
     }
 
     private func handleHandshakeFailure(_ failure: ABPHandshakeFailure) {
         guard desiredRunning else { return }
+        metrics.lastError = failure.message
         scheduleReconnect(reason: failure.message)
     }
 
@@ -533,7 +657,7 @@ final class ABPClient {
     private func teardownTransport() {
         isEstablished = false
         stopTimers()
-        handshake.cancel()
+        handshake.reset()
         connection?.cancel()
         connection = nil
         keys = nil
@@ -546,7 +670,14 @@ final class ABPClient {
 
     private func scheduleReconnect(reason: String) {
         guard desiredRunning else { return }
+        if reconnectPending {
+            // One reconnect per incident: racing send/receive/handshake
+            // failures must not inflate the attempt counter or backoff.
+            updateState(.reconnecting(attempt: max(1, reconnectAttempt), message: reason))
+            return
+        }
         teardownTransport()
+        reconnectPending = true
         reconnectAttempt += 1
 
         let exponent = min(max(reconnectAttempt - 1, 0), 5)
@@ -567,6 +698,17 @@ final class ABPClient {
         publishMetrics()
     }
 
+    private static func handshakeStateLabel(_ state: ABPHandshake.State) -> String {
+        switch state {
+        case .idle: return "idle"
+        case .helloSent: return "helloSent"
+        case .challenged: return "challenged"
+        case .authSent: return "authSent"
+        case .established: return "established"
+        case .failed: return "failed"
+        }
+    }
+
     /// `NWEndpoint.Host` wants an unbracketed IPv6 literal; the pairing layer
     /// preserves the bracketed manual-entry form for display.
     private static func endpointHost(_ host: String) -> String {
@@ -584,6 +726,7 @@ final class ABPClient {
     }
 
     private func publishMetrics() {
+        metrics.handshakeState = Self.handshakeStateLabel(handshake.state)
         let stats = latency.stats()
         metrics.latencyP50MS = stats.sampleCount > 0 ? stats.p50MS : nil
         metrics.latencyP95MS = stats.sampleCount > 0 ? stats.p95MS : nil

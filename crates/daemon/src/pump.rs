@@ -1,4 +1,4 @@
-use crate::{capture::CaptureEngine, metrics::PipelineMetrics, transport};
+use crate::{capture::CaptureEngine, metrics::PipelineMetrics, stream, transport};
 use audiobridge_core::LatencyMode;
 use bytes::Bytes;
 use std::{
@@ -50,6 +50,7 @@ pub fn spawn(
     tracks: Arc<tokio::sync::RwLock<HashMap<u64, AudioTrack>>>,
     metrics: Arc<PipelineMetrics>,
     abp: Option<AbpSink>,
+    wav: stream::PcmTap,
 ) {
     let (pcm_tx, pcm_rx) = sync_channel::<PcmFrame>(ENCODE_QUEUE);
     let (encoded_tx, mut encoded_rx) = mpsc::channel::<EncodedFrame>(PACED_QUEUE);
@@ -57,9 +58,18 @@ pub fn spawn(
 
     let initial_mode = read_mode(&mode);
     let encoder_metrics = Arc::clone(&metrics);
+    let encoder_wav = wav.clone();
     if let Err(error) = std::thread::Builder::new()
         .name("audiobridge-encode".to_owned())
-        .spawn(move || encoder_thread(pcm_rx, encoded_tx, encoder_metrics, initial_mode))
+        .spawn(move || {
+            encoder_thread(
+                pcm_rx,
+                encoded_tx,
+                encoder_metrics,
+                initial_mode,
+                encoder_wav,
+            )
+        })
     {
         tracing::error!(%error, "could not start the Opus encoder thread");
         return;
@@ -71,6 +81,7 @@ pub fn spawn(
     let capture_tracks = Arc::clone(&tracks);
     let capture_metrics = Arc::clone(&metrics);
     let capture_abp_clients = abp_clients.clone();
+    let capture_wav = wav;
     tokio::spawn(async move {
         let channels = capture.channels().max(1) as usize;
         let sample_rate = capture.sample_rate().max(1) as u64;
@@ -95,7 +106,8 @@ pub fn spawn(
             let connected = !capture_tracks.read().await.is_empty()
                 || capture_abp_clients
                     .as_ref()
-                    .is_some_and(|clients| clients.load(Ordering::Relaxed) > 0);
+                    .is_some_and(|clients| clients.load(Ordering::Relaxed) > 0)
+                || stream::active(&capture_wav);
 
             if waited.is_err() {
                 if !connected {
@@ -391,6 +403,7 @@ fn encoder_thread(
     encoded_tx: mpsc::Sender<EncodedFrame>,
     metrics: Arc<PipelineMetrics>,
     mode: LatencyMode,
+    wav: stream::PcmTap,
 ) {
     let mut configured_mode = mode;
     let mut encoder = match transport::new_opus_for(configured_mode) {
@@ -403,6 +416,10 @@ fn encoder_thread(
     // Preallocated: encoding never allocates its output buffer.
     let mut output = vec![0u8; 4_000];
     while let Ok(frame) = pcm_rx.recv() {
+        // Tap the assembled PCM before any encoder-side drops so the WAV
+        // stream keeps playing through mode switches and encode failures.
+        let pcm = Arc::new(frame.samples);
+        stream::tap_frame(&wav, Arc::clone(&pcm));
         if frame.mode != configured_mode {
             match transport::new_opus_for(frame.mode) {
                 Ok(new_encoder) => {
@@ -417,15 +434,14 @@ fn encoder_thread(
             }
         }
         let frame_ms = frame.mode.frame_ms();
-        let size =
-            match transport::encode_pcm_into(&mut encoder, &frame.samples, frame_ms, &mut output) {
-                Ok(size) => size,
-                Err(error) => {
-                    metrics.encode_failed();
-                    tracing::debug!(%error, "audio frame dropped during encoding");
-                    continue;
-                }
-            };
+        let size = match transport::encode_pcm_into(&mut encoder, &pcm, frame_ms, &mut output) {
+            Ok(size) => size,
+            Err(error) => {
+                metrics.encode_failed();
+                tracing::debug!(%error, "audio frame dropped during encoding");
+                continue;
+            }
+        };
         metrics.frame_encoded(size);
         let encoded = EncodedFrame {
             data: Bytes::copy_from_slice(&output[..size]),

@@ -45,6 +45,10 @@ impl Response {
 }
 
 fn spawn_daemon(label: &str) -> (Daemon, u16) {
+    spawn_daemon_with(label, &[], "0")
+}
+
+fn spawn_daemon_with(label: &str, extra_args: &[&str], no_auth_env: &str) -> (Daemon, u16) {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -69,6 +73,8 @@ fn spawn_daemon(label: &str) -> (Daemon, u16) {
             .arg("--audio-port")
             .arg("0")
             .arg("--static-token")
+            .args(extra_args)
+            .env("AUDIOBRIDGE_NO_AUTH", no_auth_env)
             .env("AUDIOBRIDGE_TOKEN_FILE", &token_path)
             .env("AUDIOBRIDGE_STATIC_TOKEN", "1")
             .env("AUDIOBRIDGE_CONFIG", dir.join("config.toml"))
@@ -158,6 +164,34 @@ fn http(port: u16, method: &str, path: &str, body: Option<&str>) -> Response {
     try_http(port, method, path, body).expect("HTTP request to daemon")
 }
 
+/// Status line only, without reading the body to the end: `/stream.wav` is an
+/// endless stream when capture is available, so `read_to_string` would block.
+fn http_status_only(port: u16, path: &str) -> u16 {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to daemon");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .expect("write request");
+    let mut raw = Vec::new();
+    let mut buffer = [0u8; 1024];
+    while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => raw.extend_from_slice(&buffer[..count]),
+        }
+    }
+    let text = String::from_utf8_lossy(&raw);
+    text.split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .expect("status line")
+}
+
 fn parse_response(raw: &str) -> Response {
     let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw, ""));
     let mut lines = head.split("\r\n");
@@ -191,6 +225,42 @@ fn static_routes_are_public_and_api_requires_a_token() {
 
     let index = http(port, "GET", "/", None);
     assert_eq!(index.status, 200, "index should be public");
+    assert!(
+        index.body.contains("<div id=\"root\"") || index.body.contains("type=\"module\""),
+        "index should be the embedded frontend shell: {}",
+        &index.body[..index.body.len().min(200)]
+    );
+    assert_eq!(index.header("cache-control"), Some("no-store"));
+
+    let service_worker = http(port, "GET", "/sw.js", None);
+    assert_eq!(service_worker.status, 200);
+    assert!(
+        service_worker
+            .header("content-type")
+            .is_some_and(|value| value.contains("javascript")),
+        "sw.js must be served as javascript: {:?}",
+        service_worker.header("content-type")
+    );
+    assert_eq!(service_worker.header("cache-control"), Some("no-store"));
+
+    // The hashed asset referenced by index.html gets immutable caching.
+    if let Some(start) = index.body.find("/assets/") {
+        let rest = &index.body[start..];
+        let end = rest.find(['"', '\'']).unwrap_or(rest.len());
+        let asset = http(port, "GET", &rest[..end], None);
+        assert_eq!(asset.status, 200, "embedded asset should be public");
+        assert_eq!(
+            asset.header("cache-control"),
+            Some("public, max-age=31536000, immutable")
+        );
+    }
+
+    // SPA fallback: unknown non-API paths serve the shell; unknown API paths 404.
+    let spa = http(port, "GET", "/some/client/route", None);
+    assert_eq!(spa.status, 200);
+    assert!(spa.body.contains("<div id=\"root\""));
+    let unknown_api = http(port, "GET", "/api/unknown", None);
+    assert_eq!(unknown_api.status, 404);
 
     let unauthorized = http(port, "GET", "/api/status", None);
     assert_eq!(unauthorized.status, 401);
@@ -204,6 +274,8 @@ fn static_routes_are_public_and_api_requires_a_token() {
         "status response leaked a pairing_url: {}",
         status.body
     );
+    let status_json: serde_json::Value = serde_json::from_str(&status.body).expect("status JSON");
+    assert_eq!(status_json["auth_required"], true);
 
     let settings_without_token = http(port, "POST", "/api/settings", Some(r#"{"mode":"Low"}"#));
     assert_eq!(
@@ -232,6 +304,63 @@ fn static_routes_are_public_and_api_requires_a_token() {
     assert_eq!(ios_qr.status, 200);
     assert!(ios_qr.body.contains("<svg"));
     assert_eq!(ios_qr.header("cache-control"), Some("no-store"));
+}
+
+#[test]
+fn no_auth_flag_allows_status_stream_and_pair_without_token() {
+    let (_daemon, port) = spawn_daemon_with("noauth-flag", &["--no-auth"], "0");
+
+    // Enough tokenless requests to trip the secure-mode rate limiter (10).
+    for _ in 0..15 {
+        let status = http(port, "GET", "/api/status", None);
+        assert_eq!(status.status, 200, "no-auth status must not need a token");
+        assert_eq!(status.header("cache-control"), Some("no-store"));
+        let json: serde_json::Value = serde_json::from_str(&status.body).expect("status JSON");
+        assert_eq!(json["auth_required"], false);
+    }
+
+    // 200 when capture runs, 503 when unavailable in the test env; never 401.
+    let stream_status = http_status_only(port, "/stream.wav");
+    assert_ne!(
+        stream_status, 401,
+        "no-auth stream must not require a token"
+    );
+    assert_ne!(stream_status, 429, "no-auth must skip the rate limiter");
+    assert!(
+        stream_status == 200 || stream_status == 503,
+        "unexpected /stream.wav status {stream_status}"
+    );
+
+    let pair = http(port, "GET", "/pair", None);
+    assert_eq!(pair.status, 200);
+    assert_eq!(pair.header("cache-control"), Some("no-store"));
+    assert!(
+        pair.body.contains(&format!("http://127.0.0.1:{port}/")),
+        "pair page must show the plain receiver URL: {}",
+        pair.body
+    );
+    assert!(
+        !pair.body.contains("/?token="),
+        "pair page browser URL must not carry a token in no-auth mode: {}",
+        pair.body
+    );
+
+    // Settings are reachable tokenless too (they are behind the same gate).
+    let settings = http(port, "POST", "/api/settings", Some(r#"{"mode":"Low"}"#));
+    assert_eq!(settings.status, 204);
+}
+
+#[test]
+fn no_auth_env_allows_status_without_token() {
+    let (_daemon, port) = spawn_daemon_with("noauth-env", &[], "yes");
+
+    let status = http(port, "GET", "/api/status", None);
+    assert_eq!(status.status, 200);
+    let json: serde_json::Value = serde_json::from_str(&status.body).expect("status JSON");
+    assert_eq!(json["auth_required"], false);
+
+    let stream_status = http_status_only(port, "/stream.wav");
+    assert_ne!(stream_status, 401);
 }
 
 #[test]

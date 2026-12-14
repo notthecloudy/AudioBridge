@@ -17,6 +17,7 @@ struct FileConfig {
     tls_key: Option<PathBuf>,
     audio: Option<bool>,
     audio_port: Option<u16>,
+    no_auth: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -31,6 +32,8 @@ pub struct Config {
     /// ABP/1 UDP audio transport.
     pub audio: bool,
     pub audio_port: u16,
+    /// `--no-auth`: any LAN client may use protected routes without a token.
+    pub no_auth: bool,
 }
 
 impl Config {
@@ -38,12 +41,17 @@ impl Config {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.iter().any(|arg| arg == "--help" || arg == "-h") {
             println!(
-                "AudioBridge local audio receiver\n\nUsage: audiobridge [--config PATH] [--static-token] [--ephemeral-token] [--token-file PATH] [--show-token] [--rotate-token] [--bind IP] [--port PORT] [--mode low|balanced|music] [--source-node ID] [--mdns] [--audio-port PORT] [--no-audio] [--tls-cert PATH --tls-key PATH]"
+                "AudioBridge local audio receiver\n\nUsage: audiobridge [--config PATH] [--static-token] [--ephemeral-token] [--token-file PATH] [--show-token] [--rotate-token] [--bind IP] [--port PORT] [--mode low|balanced|music] [--source-node ID] [--mdns] [--audio-port PORT] [--no-audio] [--no-auth] [--tls-cert PATH --tls-key PATH]"
             );
 
             std::process::exit(0);
         }
         let file = load_file(config_path(&args)?)?;
+        let no_auth = parse_no_auth(
+            &args,
+            std::env::var("AUDIOBRIDGE_NO_AUTH").ok().as_deref(),
+            &file,
+        );
         let audio = parse_audio(&args, &file);
         let audio_port = parse_audio_port(&args, &file);
         let bind = value(&args, "--bind")
@@ -89,8 +97,19 @@ impl Config {
             tls_key,
             audio,
             audio_port,
+            no_auth,
         })
     }
+}
+
+/// No-auth is off by default; `--no-auth`, `AUDIOBRIDGE_NO_AUTH=1|true|yes`
+/// (case-insensitive), or `no_auth = true` in the config file enables it.
+fn parse_no_auth(args: &[String], env: Option<&str>, file: &FileConfig) -> bool {
+    args.iter().any(|arg| arg == "--no-auth")
+        || env.is_some_and(|value| {
+            matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        })
+        || file.no_auth.unwrap_or(false)
 }
 
 /// ABP/1 is on by default; `--no-audio` or `audio = false` disables it.
@@ -140,6 +159,7 @@ fn load_file(path: PathBuf) -> Result<FileConfig> {
             tls_key: None,
             audio: None,
             audio_port: None,
+            no_auth: None,
         });
     }
     let text =
@@ -172,7 +192,10 @@ fn value_path(args: &[String], name: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_AUDIO_PORT, FileConfig, parse_audio, parse_audio_port, parse_mode, value};
+    use super::{
+        DEFAULT_AUDIO_PORT, FileConfig, parse_audio, parse_audio_port, parse_mode, parse_no_auth,
+        value,
+    };
     use audiobridge_core::LatencyMode;
 
     fn file(audio: Option<bool>, audio_port: Option<u16>) -> FileConfig {
@@ -186,6 +209,7 @@ mod tests {
             tls_key: None,
             audio,
             audio_port,
+            no_auth: None,
         }
     }
 
@@ -205,6 +229,22 @@ mod tests {
     fn parses_named_modes() {
         assert_eq!(parse_mode("game").unwrap(), LatencyMode::Low);
         assert!(parse_mode("unknown").is_err());
+    }
+
+    #[test]
+    fn no_auth_defaults_off_and_flag_env_or_file_enable_it() {
+        let mut file = file(None, None);
+        assert!(!parse_no_auth(&[], None, &file));
+        assert!(!parse_no_auth(&[], Some("0"), &file));
+        assert!(!parse_no_auth(&[], Some("false"), &file));
+        assert!(parse_no_auth(&["--no-auth".into()], None, &file));
+        assert!(parse_no_auth(&[], Some("1"), &file));
+        assert!(parse_no_auth(&[], Some("TRUE"), &file));
+        assert!(parse_no_auth(&[], Some("Yes"), &file));
+        file.no_auth = Some(true);
+        assert!(parse_no_auth(&[], None, &file));
+        file.no_auth = Some(false);
+        assert!(!parse_no_auth(&[], None, &file));
     }
 
     #[test]

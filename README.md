@@ -14,7 +14,7 @@ AudioBridge is a local-network PC audio receiver for phones and tablets. The Rus
 - Installable mobile PWA with app icon, safe-area layout, and offline shell.
 - Receiver controls for profile, volume, bass EQ, pairing-link copy, and live capture/network diagnostics.
 - Fixed per-profile receiver jitter targets (Low 20 ms, Balanced 40 ms, Music 60 ms) applied through `jitterBufferTarget`/`playoutDelayHint`. There is no playback-rate or drift correction: the receiver does not resample or bend the playback clock.
-- JSON status endpoints: `/api/status`, `/api/metrics`, all token-authenticated.
+- JSON status endpoints: `/api/status`, `/api/metrics`, token-authenticated unless `--no-auth` is set.
 - Persistent 64-character static token mode with restrictive file permissions.
 - Persistent TOML configuration at `~/.config/audiobridge/config.toml`.
 - Built-in pairing page and QR code at `/pair`, plus `audiobridge pair`.
@@ -39,6 +39,16 @@ That command prints the receiver URL (`http://HOST:8765/?token=...`) on the firs
 
 Configuration is loaded from `~/.config/audiobridge/config.toml` when present. CLI flags override environment variables, which override the file. Copy `packaging/audiobridge.config.toml.example` as a starting point.
 
+### Web frontend
+
+The browser receiver lives in `web-ui/` (React/Vite). `web-ui/dist/` is embedded into the daemon at compile time, so build it BEFORE `cargo build`:
+
+```sh
+cd web-ui && npm ci && npm run build
+```
+
+The built `dist` is committed to the repo, so a plain `cargo build` also works without Node. Hashed files under `/assets/` are served with immutable caching; unknown non-API paths fall back to `index.html` (SPA), while `/sw.js` and `/` are served `no-store` so updates land immediately.
+
 ### Native iOS app (ABP/1)
 
 The daemon also serves the native iOS receiver over **ABP/1 UDP on port `47832`** by default. `audiobridge pair` and the `/pair` page emit a second QR for the app; `/pair/ios.svg` renders only the ABP QR. The browser receiver remains the fallback. Disable the UDP transport with `--no-audio` (or `audio = false` in the TOML file). Change the port with `--audio-port PORT`, `audio_port` in the TOML file, or `AUDIOBRIDGE_AUDIO_PORT`. Allow inbound **UDP 47832** (or the configured port) through the host firewall; on Windows the installer's firewall rule covers it. The pairing QR contains the token, so treat it as a secret.
@@ -50,7 +60,15 @@ Every control and data route requires the 64-character token: `/api/*` (includin
 - Query string: `?token=TOKEN` (used by QR links, the receiver, and the WebSocket).
 - Header: `Authorization: Bearer TOKEN` (used by `curl` and scripts).
 
-The static pages `/`, `/app.js`, `/styles.css`, `/manifest.webmanifest`, `/icon.svg`, and `/sw.js` are served without authentication but are inert without a token. Unauthenticated requests to protected routes return `401`; ten failures from one address inside a minute block that address for a minute with `429 Too Many Requests` and `Retry-After`. Protected responses carry `Cache-Control: no-store`. The token is compared in constant time and is never written to the log.
+The web frontend (`/`, `/assets/*`, `/manifest.webmanifest`, `/icon.svg`, `/sw.js`) is served without authentication but is inert without a token. Unauthenticated requests to protected routes return `401`; ten failures from one address inside a minute block that address for a minute with `429 Too Many Requests` and `Retry-After`. Protected responses carry `Cache-Control: no-store`. The token is compared in constant time and is never written to the log. `/api/status` reports `auth_required` (`true` unless no-auth mode below is on) so a client knows whether to ask for a token.
+
+#### No-pairing mode (`--no-auth`)
+
+`--no-auth` (or `AUDIOBRIDGE_NO_AUTH=1|true|yes`, case-insensitive, or `no_auth = true` in `config.toml`) turns off token checks on the web receiver: anyone on the LAN opens `http://HOST:8765/` with no token and no pairing, and the rate limiter is skipped. The daemon still generates and stores its token, and the native iOS app (ABP/1) still pairs with a token QR; only the web routes are open. Startup logs a loud `AUTH DISABLED (--no-auth)` warning.
+
+Risk: any device on the LAN — guests, IoT gadgets, compromised phones — can connect, hear the captured audio (`/stream.wav`, `/ws`), and change settings and volume (`/api/settings`, `/api/volume`). Use it only on LANs where every device is trusted; never with port forwarding or on shared/guest networks.
+
+Persist it across reboots by adding the flag to the service unit, e.g. `ExecStart=%h/.local/bin/audiobridge --static-token --mode balanced --no-auth`, then `systemctl --user daemon-reload` and restart the service.
 
 With `mdns = true`, the daemon advertises `_audiobridge._tcp.local.` as `audiobridge.local` with TXT `path=/`. That advertisement is unauthenticated and carries no token: `/` serves the inert app shell, and every control/audio route behind it requires the token. Use `audiobridge pair` for a tokenized URL, or open `http://audiobridge.local:8765/?token=TOKEN`.
 

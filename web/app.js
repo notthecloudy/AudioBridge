@@ -31,8 +31,9 @@ let receiver = null;
 let elementOnly = false;
 let backgroundAudio = false;
 let backgroundAudioBusy = false;
-let backgroundAbort = null;
-let backgroundWatchdog = null;
+// Persisted background preference: survives cleanup()/reconnect, unlike the
+// in-memory flag above (cleanup resets it on every disconnect).
+const backgroundEnabled = () => localStorage.getItem('audiobridge-background') === '1';
 let playbackStream = null;
 let reconnectTimer = null;
 let metricsTimer = null;
@@ -65,7 +66,10 @@ const setVolume = (value) => {
   const level = Number(value);
   volume.value = String(level);
   volumeValue.textContent = `${Math.round(level * 100)}%`;
-  if ((elementOnly || backgroundAudio) && audio) audio.volume = level;
+  // Element volume only drives the element-only fallback. With the graph
+  // connected, audible gain is gainNode's; in background mode the element
+  // must stay at volume 0 and never be written here.
+  if (elementOnly && audio) audio.volume = level;
   if (gainNode && audioContext) gainNode.gain.setTargetAtTime(level, audioContext.currentTime, .025);
 };
 
@@ -80,8 +84,6 @@ function cleanup() {
   if (bassFilter) { bassFilter.disconnect(); bassFilter = null; }
   if (limiter) { limiter.disconnect(); limiter = null; }
   receiver = null;
-  if (backgroundAbort) { backgroundAbort.abort(); backgroundAbort = null; }
-  if (backgroundWatchdog) { clearTimeout(backgroundWatchdog); backgroundWatchdog = null; }
   backgroundAudio = false;
   // Keep the single shared element in the DOM (paused, src cleared): both
   // playback paths reuse it, and iOS only keeps a persistent in-DOM element
@@ -93,7 +95,7 @@ function cleanup() {
 }
 
 function scheduleReconnect() {
-  if (backgroundAudio || reconnectTimer || (!token && !authOpen)) return;
+  if (reconnectTimer || (!token && !authOpen)) return;
   const delay = Math.min(15000, 1000 * 2 ** attempts++);
   setState(`Reconnecting in ${Math.ceil(delay / 1000)}s…`);
   reconnectTimer = setTimeout(() => { reconnectTimer = null; cleanup(); open(); }, delay);
@@ -181,6 +183,14 @@ async function prepareAudio(stream) {
       mediaSource.connect(bassFilter).connect(limiter).connect(gainNode).connect(audioContext.destination);
     }
   }
+  // Background mode (persisted, incl. across reconnects): keep the element
+  // unmuted at volume 0 so iOS keeps it and the audible graph alive on
+  // lock. The element-only fallback has no graph, so there the element
+  // stays the audible path at slider volume.
+  if (backgroundEnabled() && !elementOnly) {
+    audio.muted = false;
+    audio.volume = 0;
+  }
   setVolume(volume.value);
   await audio.play().catch(() => { hint.textContent = 'Tap Connect again to allow audio playback.'; });
   updateMediaSession();
@@ -207,95 +217,41 @@ async function enableBackgroundAudio() {
   if (backgroundAudio || backgroundAudioBusy) return;
   backgroundAudioBusy = true;
   try {
-    // Tear down the WebRTC path (peer connection, socket, audio graph).
-    cleanup();
+    // Background mode keeps the WebRTC transport. Audible audio comes from
+    // the AudioContext graph; the element only needs to look like playing
+    // media to iOS: unmuted, at volume 0, playing the stream. A muted
+    // element (default sink) or a separate HTTP stream element is
+    // suspended on lock, which kills the graph with it.
+    await primePlayback();
+    if (!peer && socket?.readyState !== WebSocket.OPEN && (token || authOpen)) open();
     backgroundAudio = true;
     localStorage.setItem('audiobridge-background', '1');
     backgroundToggle.checked = true;
 
-    // Reuse the single shared element (created once by whichever path ran
-    // first); a fresh element per toggle loses iOS lock-screen eligibility.
-    if (!audio) audio = new Audio();
     const el = audio;
-    const abort = new AbortController();
-    backgroundAbort = abort;
     el.playsInline = true;
     el.setAttribute('playsinline', '');
-    el.preload = 'auto';
-    el.autoplay = false;
-    el.srcObject = null;
     el.muted = false;
-    el.volume = Number(volume.value);
-    // Append once, before setting src: iOS will not start loading a
-    // detached media element, and setting src starts the load immediately.
+    // Graph path: element stays silent at 0, gainNode owns audible gain.
+    // Element-only fallback: the element is the audible path, keep slider.
+    el.volume = elementOnly ? Number(volume.value) : 0;
     if (!el.parentNode) document.body.appendChild(el);
     updateMediaSession();
     setMediaPlaybackState('playing');
 
-    let playing = false;
-    const describe = () => `code=${el.error?.code ?? 'none'}${el.error?.message ? ` (${el.error.message})` : ''} ready=${el.readyState} net=${el.networkState} paused=${el.paused}`;
-    const fail = (message) => {
-      abort.abort();
-      if (backgroundWatchdog) { clearTimeout(backgroundWatchdog); backgroundWatchdog = null; }
-      console.error('AudioBridge background audio failed:', describe());
-      hint.textContent = message;
-      setState('Connection error');
-      try { el.pause(); el.removeAttribute('src'); el.srcObject = null; el.load(); } catch {}
-      // Keep the shared element in the DOM for the next attempt; only the
-      // playback state is torn down.
-      setMediaPlaybackState('none');
-      backgroundAudio = false;
-      localStorage.setItem('audiobridge-background', '0');
-      backgroundToggle.checked = false;
-    };
-
-    el.addEventListener('playing', () => {
-      playing = true;
-      if (backgroundWatchdog) { clearTimeout(backgroundWatchdog); backgroundWatchdog = null; }
-      updateMediaSession();
-      setMediaPlaybackState('playing');
-    }, { signal: abort.signal });
-    // iOS sometimes leaves the element paused at canplay despite play().
-    el.addEventListener('canplay', () => {
-      if (audio === el && el.paused) el.play().catch((error) => console.warn('AudioBridge background audio canplay play() retry failed:', error));
-    }, { signal: abort.signal });
-    el.addEventListener('error', () => {
-      if (audio !== el || !backgroundAudio) return;
-      console.error('AudioBridge background audio error event:', describe());
-      // A stream that is actually playing survives a transient error event
-      // on iOS (e.g. a range retry); only tear down when playback is down.
-      if (playing && !el.paused && el.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
-        hint.textContent = `Background audio error (${describe()}); still playing.`;
+    if (playbackStream) {
+      try {
+        await el.play();
+      } catch {
+        hint.textContent = 'Tap Connect again to allow audio playback.';
+        if (!elementOnly) el.muted = true;
+        setMediaPlaybackState('none');
+        backgroundAudio = false;
+        localStorage.setItem('audiobridge-background', '0');
+        backgroundToggle.checked = false;
         return;
       }
-      fail(`Background audio stream failed (${describe()}). Tap to retry.`);
-    }, { signal: abort.signal });
-
-    el.src = token ? `/stream.mp3?token=${encodeURIComponent(token)}` : '/stream.mp3';
-
-    // No playing/error within 10s means the stream stalled silently; fail
-    // with diagnostics instead of leaving play() pending forever.
-    backgroundWatchdog = setTimeout(() => {
-      backgroundWatchdog = null;
-      if (audio !== el || !backgroundAudio || playing) return;
-      fail(`Background audio stalled (${describe()}). Tap to retry.`);
-    }, 10000);
-
-    try {
-      await el.play();
-    } catch (error) {
-      console.error('AudioBridge background audio play() failed:', error, describe());
-      if (audio !== el || !backgroundAudio) return; // already torn down; keep first hint
-      if (!(!el.paused && el.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA)) {
-        fail(`Could not start background audio (${error?.name ?? 'Error'}: ${error?.message ?? error}; ${describe()}). Tap to retry.`);
-        return;
-      }
-      // play() rejected (interrupted) but the element is playing; keep it.
     }
-    if (audio !== el || !backgroundAudio) return;
-
-    setState('Background audio', true);
-    connectText.textContent = 'Connect';
     hint.textContent = 'Background audio keeps playing when this tab is backgrounded.';
   } finally {
     backgroundAudioBusy = false;
@@ -311,22 +267,14 @@ async function disableBackgroundAudio() {
   }
   backgroundAudioBusy = true;
   try {
-    if (backgroundAbort) { backgroundAbort.abort(); backgroundAbort = null; }
-    if (backgroundWatchdog) { clearTimeout(backgroundWatchdog); backgroundWatchdog = null; }
-    if (audio) {
-      const el = audio;
-      try { el.pause(); el.removeAttribute('src'); el.srcObject = null; el.load(); } catch {}
-      // Element stays in the DOM and referenced: shared with the WebRTC
-      // path and the next background enable.
-    }
-    setMediaPlaybackState('none');
     backgroundAudio = false;
     localStorage.setItem('audiobridge-background', '0');
     backgroundToggle.checked = false;
-
-    // Restore the muted media-session sink and re-establish WebRTC.
-    await primePlayback();
-    if (token || authOpen) open();
+    // Restore the muted media-session sink. WebRTC stays connected and the
+    // graph keeps playing; slider gain stays on gainNode. Element-only
+    // fallback has no graph, so its element must stay unmuted/audible.
+    if (audio && !elementOnly) audio.muted = true;
+    setMediaPlaybackState('none');
   } finally {
     backgroundAudioBusy = false;
   }
@@ -340,7 +288,8 @@ function setMediaPlaybackState(state) {
 function updateMediaSession() {
   if (!('mediaSession' in navigator)) return;
   navigator.mediaSession.metadata = new MediaMetadata({ title: 'AudioBridge', artist: 'Local audio receiver', album: 'AudioBridge' });
-  // The element is muted, so the context is what actually starts and stops the graph.
+  // The audible path is the context graph (element muted at volume 1, or
+  // unmuted at volume 0 in background mode); handlers drive both.
   const play = () => { audioContext?.resume().catch(() => {}); audio?.play().catch(() => {}); };
   const pause = () => { audio?.pause(); audioContext?.suspend().catch(() => {}); };
   for (const [action, handler] of [['play', play], ['pause', pause]]) {
@@ -371,7 +320,6 @@ async function negotiate(message) {
 }
 
 function open() {
-  if (backgroundAudio) return;
   setState('Connecting…');
   socket = new WebSocket(wsUrl());
   socket.onopen = () => { hint.textContent = 'Audio is streamed directly over your local network.'; metricsTimer = setInterval(updateMetrics, 2000); };

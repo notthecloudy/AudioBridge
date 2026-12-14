@@ -83,8 +83,10 @@ function cleanup() {
   if (backgroundAbort) { backgroundAbort.abort(); backgroundAbort = null; }
   if (backgroundWatchdog) { clearTimeout(backgroundWatchdog); backgroundWatchdog = null; }
   backgroundAudio = false;
-  // Discard the element so the next connection starts with a fresh media-session sink.
-  if (audio) { audio.pause(); audio.srcObject = null; audio.src = ''; audio = null; }
+  // Keep the single shared element in the DOM (paused, src cleared): both
+  // playback paths reuse it, and iOS only keeps a persistent in-DOM element
+  // eligible to continue through lock/background.
+  if (audio) { audio.pause(); audio.srcObject = null; audio.src = ''; }
   elementOnly = false;
   playbackStream = null;
   visualizer.classList.remove('live');
@@ -211,18 +213,24 @@ async function enableBackgroundAudio() {
     localStorage.setItem('audiobridge-background', '1');
     backgroundToggle.checked = true;
 
-    const el = new Audio();
-    audio = el;
+    // Reuse the single shared element (created once by whichever path ran
+    // first); a fresh element per toggle loses iOS lock-screen eligibility.
+    if (!audio) audio = new Audio();
+    const el = audio;
     const abort = new AbortController();
     backgroundAbort = abort;
     el.playsInline = true;
+    el.setAttribute('playsinline', '');
     el.preload = 'auto';
     el.autoplay = false;
+    el.srcObject = null;
     el.muted = false;
     el.volume = Number(volume.value);
-    // Append to the DOM before setting src: iOS will not start loading a
+    // Append once, before setting src: iOS will not start loading a
     // detached media element, and setting src starts the load immediately.
-    document.body.appendChild(el);
+    if (!el.parentNode) document.body.appendChild(el);
+    updateMediaSession();
+    setMediaPlaybackState('playing');
 
     let playing = false;
     const describe = () => `code=${el.error?.code ?? 'none'}${el.error?.message ? ` (${el.error.message})` : ''} ready=${el.readyState} net=${el.networkState} paused=${el.paused}`;
@@ -232,9 +240,10 @@ async function enableBackgroundAudio() {
       console.error('AudioBridge background audio failed:', describe());
       hint.textContent = message;
       setState('Connection error');
-      try { el.pause(); el.removeAttribute('src'); el.load(); } catch {}
-      el.remove();
-      if (audio === el) audio = null;
+      try { el.pause(); el.removeAttribute('src'); el.srcObject = null; el.load(); } catch {}
+      // Keep the shared element in the DOM for the next attempt; only the
+      // playback state is torn down.
+      setMediaPlaybackState('none');
       backgroundAudio = false;
       localStorage.setItem('audiobridge-background', '0');
       backgroundToggle.checked = false;
@@ -243,6 +252,8 @@ async function enableBackgroundAudio() {
     el.addEventListener('playing', () => {
       playing = true;
       if (backgroundWatchdog) { clearTimeout(backgroundWatchdog); backgroundWatchdog = null; }
+      updateMediaSession();
+      setMediaPlaybackState('playing');
     }, { signal: abort.signal });
     // iOS sometimes leaves the element paused at canplay despite play().
     el.addEventListener('canplay', () => {
@@ -304,10 +315,11 @@ async function disableBackgroundAudio() {
     if (backgroundWatchdog) { clearTimeout(backgroundWatchdog); backgroundWatchdog = null; }
     if (audio) {
       const el = audio;
-      audio = null;
-      try { el.pause(); el.removeAttribute('src'); el.load(); } catch {}
-      el.remove();
+      try { el.pause(); el.removeAttribute('src'); el.srcObject = null; el.load(); } catch {}
+      // Element stays in the DOM and referenced: shared with the WebRTC
+      // path and the next background enable.
     }
+    setMediaPlaybackState('none');
     backgroundAudio = false;
     localStorage.setItem('audiobridge-background', '0');
     backgroundToggle.checked = false;
@@ -318,6 +330,11 @@ async function disableBackgroundAudio() {
   } finally {
     backgroundAudioBusy = false;
   }
+}
+
+function setMediaPlaybackState(state) {
+  if (!('mediaSession' in navigator)) return;
+  try { navigator.mediaSession.playbackState = state; } catch { /* older Safari may reject the value */ }
 }
 
 function updateMediaSession() {

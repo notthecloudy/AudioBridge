@@ -12,6 +12,7 @@ rust-version = "1.88"
 anyhow = "1"
 cpal = "0.16"
 bytes = "1"
+audio2mp3-core = "0.2"
 opus = "0.3"
 webrtc = "0.11"
 axum = { version = "0.8", features = ["ws"] }

@@ -260,7 +260,7 @@ async function enableBackgroundAudio() {
       fail(`Background audio stream failed (${describe()}). Tap to retry.`);
     }, { signal: abort.signal });
 
-    el.src = token ? `/stream.wav?token=${encodeURIComponent(token)}` : '/stream.wav';
+    el.src = token ? `/stream.mp3?token=${encodeURIComponent(token)}` : '/stream.mp3';
 
     // No playing/error within 10s means the stream stalled silently; fail
     // with diagnostics instead of leaving play() pending forever.

@@ -260,7 +260,7 @@ async fn main() -> Result<()> {
         .route("/api/status", get(status))
         .route("/api/metrics", get(metrics))
         .route("/api/diagnostics/tone.wav", get(tone))
-        .route("/stream.wav", get(stream_wav))
+        .route("/stream.mp3", get(stream_mp3))
         .route("/api/sources", get(source_list))
         .route("/api/settings", post(settings))
         .route("/api/volume", post(volume))
@@ -630,13 +630,14 @@ async fn tone(query: Query<HashMap<String, String>>) -> impl IntoResponse {
     }
 }
 
-/// Endless WAV stream for the web receiver. iOS Safari suspends Web Audio in a
-/// backgrounded tab, but a media element playing an HTTP stream keeps running.
-/// A `Range` header is deliberately ignored (full 200 stream from the live
-/// edge); the response advertises `Accept-Ranges: none`.
-async fn stream_wav(State(s): State<AppState>, headers: HeaderMap) -> Response {
+/// Endless MP3 stream for the web receiver. iOS Safari suspends Web Audio in a
+/// backgrounded tab and rejects endless WAV streams outright, but a media
+/// element playing an HTTP MP3 stream keeps running. A `Range` header is
+/// deliberately ignored (full 200 stream from the live edge); the response
+/// advertises `Accept-Ranges: none`.
+async fn stream_mp3(State(s): State<AppState>, headers: HeaderMap) -> Response {
     if headers.contains_key(header::RANGE) {
-        tracing::debug!("stream.wav range request ignored; serving live stream");
+        tracing::debug!("stream.mp3 range request ignored; serving live stream");
     }
     if s.capture.as_ref().is_none() {
         return (

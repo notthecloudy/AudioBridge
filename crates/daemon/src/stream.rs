@@ -1,12 +1,15 @@
-//! Endless WAV stream for the web receiver.
+//! Endless MP3 stream for the web receiver.
 //!
 //! iOS Safari suspends Web Audio while the tab is backgrounded, but a media
-//! element playing an HTTP audio stream keeps decoding. The pump publishes
-//! every assembled f32 PCM frame to a broadcast channel; this module turns that
-//! tap into a chunked `audio/wav` response with an endless RIFF header.
+//! element playing an HTTP audio stream keeps decoding. It rejects the old
+//! endless WAV stream outright (`MEDIA_ERR_SRC_NOT_SUPPORTED`), while MP3
+//! streams play reliably in background tabs. The pump publishes every
+//! assembled f32 PCM frame to a broadcast channel; this module encodes that
+//! tap into a chunked `audio/mpeg` response, one MP3 encoder per listener.
 
 use std::{convert::Infallible, sync::Arc};
 
+use audio2mp3_core::{Bitrate, EncoderConfig, Mp3Encoder};
 use axum::{
     body::Body,
     http::{HeaderValue, header},
@@ -23,7 +26,7 @@ pub(crate) const TAP_CAPACITY: usize = 8;
 
 /// One assembled interleaved f32 PCM frame, shared by every listener.
 pub(crate) type PcmFrame = Arc<Vec<f32>>;
-/// The pump's fan-out point for the WAV stream.
+/// The pump's fan-out point for the MP3 stream.
 pub(crate) type PcmTap = broadcast::Sender<PcmFrame>;
 
 /// Create the tap shared by the pump and the HTTP handler.
@@ -31,7 +34,7 @@ pub(crate) fn channel() -> PcmTap {
     broadcast::channel(TAP_CAPACITY).0
 }
 
-/// True while at least one WAV listener is attached.
+/// True while at least one MP3 listener is attached.
 pub(crate) fn active(tap: &PcmTap) -> bool {
     tap.receiver_count() > 0
 }
@@ -44,45 +47,26 @@ pub(crate) fn tap_frame(tap: &PcmTap, frame: PcmFrame) {
     }
 }
 
-/// Declared data-chunk size: about one hour at 48 kHz stereo 16-bit.
-/// Finite, not 0xFFFFFFFF: iOS AVFoundation rejects a WAV whose RIFF/data
-/// sizes are unbounded, and a finite size still outlives any listening
-/// session (the HTTP body stays chunked and open-ended regardless).
-const DATA_SIZE: u32 = 0x2932_E000;
-/// Silence sent ahead of the first live frame, in stereo sample frames.
-const PRIMING_FRAMES: usize = (SAMPLE_RATE / 10) as usize;
+/// Silence (in stereo sample frames) encoded ahead of the first live frame.
+/// 0.2 s: enough samples to clear the encoder delay and lookahead so the
+/// first MP3 frames flush immediately instead of waiting for the pump to
+/// assemble and encode a live frame after capture cold-starts.
+const PRIMING_FRAMES: usize = (SAMPLE_RATE / 5) as usize;
 
-/// Canonical 44-byte PCM WAV header. The RIFF size covers everything after
-/// its first 8 bytes, so it is the data size plus the 36 header bytes that
-/// follow it; the data size is finite (see `DATA_SIZE`).
-pub(crate) fn wav_header() -> [u8; 44] {
-    let byte_rate = SAMPLE_RATE * CHANNELS as u32 * 2;
-    let block_align = CHANNELS * 2;
-    let mut header = [0u8; 44];
-    header[0..4].copy_from_slice(b"RIFF");
-    header[4..8].copy_from_slice(&(DATA_SIZE + 36).to_le_bytes());
-    header[8..12].copy_from_slice(b"WAVE");
-    header[12..16].copy_from_slice(b"fmt ");
-    header[16..20].copy_from_slice(&16u32.to_le_bytes());
-    header[20..22].copy_from_slice(&1u16.to_le_bytes());
-    header[22..24].copy_from_slice(&CHANNELS.to_le_bytes());
-    header[24..28].copy_from_slice(&SAMPLE_RATE.to_le_bytes());
-    header[28..32].copy_from_slice(&byte_rate.to_le_bytes());
-    header[32..34].copy_from_slice(&block_align.to_le_bytes());
-    header[34..36].copy_from_slice(&16u16.to_le_bytes());
-    header[36..40].copy_from_slice(b"data");
-    header[40..44].copy_from_slice(&DATA_SIZE.to_le_bytes());
-    header
-}
-
-/// Header plus a short burst of silence, sent as the very first body chunk.
-/// iOS AVFoundation needs header + data bytes in hand before it will report
-/// `canplay`; without this the first bytes wait for the pump to assemble and
-/// encode a live frame after capture cold-starts.
-pub(crate) fn priming_chunk() -> Vec<u8> {
-    let mut bytes = wav_header().to_vec();
-    bytes.resize(44 + PRIMING_FRAMES * CHANNELS as usize * 2, 0);
-    bytes
+/// Per-connection MP3 encoder: 48 kHz stereo at 128 kbps CBR. No Info/Xing
+/// frame is enabled: that frame is only finalized at end-of-stream, which
+/// this endless stream never reaches. Boxed: the encoder state is large, and
+/// embedding it by value in the body stream overflows thread stacks when the
+/// stream is moved.
+fn new_encoder() -> Box<Mp3Encoder> {
+    Box::new(
+        Mp3Encoder::new(EncoderConfig {
+            sample_rate: SAMPLE_RATE,
+            channels: CHANNELS as u8,
+            bitrate: Bitrate::Kbps128,
+        })
+        .expect("48 kHz stereo 128 kbps is a valid MP3 configuration"),
+    )
 }
 
 /// Clamp and round one f32 sample to 16-bit PCM.
@@ -90,34 +74,52 @@ pub(crate) fn sample_to_i16(sample: f32) -> i16 {
     (sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16
 }
 
-/// Interleaved 16-bit little-endian PCM for one frame.
-pub(crate) fn pcm_bytes(samples: &[f32]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(samples.len() * 2);
-    for sample in samples {
-        bytes.extend_from_slice(&sample_to_i16(*sample).to_le_bytes());
+/// Encode one interleaved f32 frame to MP3 bytes. The encoder buffers
+/// internally, so small frames may produce no output yet; an encode error
+/// drops the frame instead of breaking the stream.
+fn encode_frame(encoder: &mut Mp3Encoder, samples: &[f32]) -> Vec<u8> {
+    let pcm: Vec<i16> = samples
+        .iter()
+        .map(|sample| sample_to_i16(*sample))
+        .collect();
+    let mut out = Vec::new();
+    match encoder.encode(&pcm, &mut out) {
+        Ok(()) => out,
+        Err(error) => {
+            tracing::warn!(?error, "MP3 encode failed; dropping frame");
+            Vec::new()
+        }
     }
-    bytes
 }
 
-/// Endless `audio/wav` response fed by the pump's PCM tap. The body is chunked
-/// (no `Content-Length` to conflict with the finite WAV sizes), so the
-/// connection stays open for the lifetime of the listener. The tap
-/// subscription is taken synchronously here, before the body is polled, and
-/// the priming chunk leads the stream so headers and first data flush
-/// together instead of waiting for a live pump frame. Range requests are
-/// ignored: this is a live stream, advertised with `Accept-Ranges: none`.
+/// Endless `audio/mpeg` response fed by the pump's PCM tap. The body is
+/// chunked and open-ended, so the connection stays open for the lifetime of
+/// the listener. The tap subscription and encoder are taken synchronously
+/// here, before the body is polled, and encoded priming silence leads the
+/// stream so the first frames flush together instead of waiting for a live
+/// pump frame. Range requests are ignored: this is a live stream, advertised
+/// with `Accept-Ranges: none`.
 pub(crate) fn response(tap: &PcmTap) -> Response {
     let frames = BroadcastStream::new(tap.subscribe());
-    let priming = tokio_stream::once(Ok::<Bytes, Infallible>(Bytes::from(priming_chunk())));
-    let frames = frames.filter_map(|frame| match frame {
-        Ok(samples) => Some(Ok::<Bytes, Infallible>(Bytes::from(pcm_bytes(&samples)))),
+    let mut encoder = new_encoder();
+    let priming = encode_frame(&mut encoder, &vec![0.0; PRIMING_FRAMES * CHANNELS as usize]);
+    let priming = tokio_stream::once(Ok::<Bytes, Infallible>(Bytes::from(priming)));
+    let frames = frames.filter_map(move |frame| match frame {
+        Ok(samples) => {
+            let encoded = encode_frame(&mut encoder, &samples);
+            if encoded.is_empty() {
+                None
+            } else {
+                Some(Ok::<Bytes, Infallible>(Bytes::from(encoded)))
+            }
+        }
         // A lagging listener skips to the newest retained frame; lag never
         // terminates the stream.
         Err(_) => None,
     });
     let mut response = Body::from_stream(priming.chain(frames)).into_response();
     let headers = response.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("audio/wav"));
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("audio/mpeg"));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -131,26 +133,6 @@ pub(crate) fn response(tap: &PcmTap) -> Response {
 mod tests {
     use super::*;
     use tokio::sync::broadcast::error::TryRecvError;
-
-    #[test]
-    fn wav_header_is_canonical_and_finite() {
-        let header = wav_header();
-        assert_eq!(header.len(), 44);
-        let mut expected = Vec::new();
-        expected.extend_from_slice(b"RIFF");
-        expected.extend_from_slice(&(0x2932_E000u32 + 36).to_le_bytes());
-        expected.extend_from_slice(b"WAVEfmt ");
-        expected.extend_from_slice(&16u32.to_le_bytes());
-        expected.extend_from_slice(&1u16.to_le_bytes());
-        expected.extend_from_slice(&2u16.to_le_bytes());
-        expected.extend_from_slice(&48_000u32.to_le_bytes());
-        expected.extend_from_slice(&192_000u32.to_le_bytes());
-        expected.extend_from_slice(&4u16.to_le_bytes());
-        expected.extend_from_slice(&16u16.to_le_bytes());
-        expected.extend_from_slice(b"data");
-        expected.extend_from_slice(&0x2932_E000u32.to_le_bytes());
-        assert_eq!(header.to_vec(), expected);
-    }
 
     #[test]
     fn samples_clamp_and_round_to_i16() {
@@ -167,17 +149,45 @@ mod tests {
         assert_eq!(sample_to_i16(f32::NAN), 0);
     }
 
-    #[test]
-    fn pcm_bytes_are_little_endian() {
-        assert_eq!(pcm_bytes(&[0.5, -0.5]), vec![0x00, 0x40, 0x00, 0xC0]);
-        assert_eq!(pcm_bytes(&[]), Vec::<u8>::new());
+    fn sine_frame() -> Vec<f32> {
+        let mut samples = Vec::with_capacity(SAMPLE_RATE as usize * CHANNELS as usize);
+        for index in 0..SAMPLE_RATE as usize {
+            let value = (2.0 * std::f32::consts::PI * 440.0 * index as f32 / SAMPLE_RATE as f32)
+                .sin()
+                * 0.5;
+            samples.push(value);
+            samples.push(value);
+        }
+        samples
     }
 
     #[test]
-    fn response_advertises_a_no_store_wav_stream() {
+    fn sine_frame_encodes_to_mp3_frame_sync() {
+        let mut encoder = new_encoder();
+        let out = encode_frame(&mut encoder, &sine_frame());
+        assert!(!out.is_empty(), "a 1 s sine frame must encode");
+        assert_eq!(out[0], 0xFF);
+        assert_eq!(out[1] & 0xE0, 0xE0, "second byte must carry frame sync");
+    }
+
+    #[test]
+    fn silence_encodes_without_flush() {
+        // The crate emits frames as soon as its delay/lookahead clears, so a
+        // 1 s silence frame yields output before any flush. That is what
+        // keeps the endless stream flowing during quiet passages.
+        let mut encoder = new_encoder();
+        let silence = vec![0.0; SAMPLE_RATE as usize * CHANNELS as usize];
+        let out = encode_frame(&mut encoder, &silence);
+        assert!(!out.is_empty(), "silence must encode without flush");
+        assert_eq!(out[0], 0xFF);
+        assert_eq!(out[1] & 0xE0, 0xE0);
+    }
+
+    #[test]
+    fn response_advertises_a_no_store_mp3_stream() {
         let tap = channel();
         let response = response(&tap);
-        assert_eq!(response.headers()[header::CONTENT_TYPE], "audio/wav");
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "audio/mpeg");
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         assert_eq!(
             response.headers()[header::X_CONTENT_TYPE_OPTIONS],
@@ -185,14 +195,6 @@ mod tests {
         );
         assert!(response.headers().get(header::CONTENT_LENGTH).is_none());
         assert_eq!(response.headers()[header::ACCEPT_RANGES], "none");
-    }
-
-    #[test]
-    fn priming_chunk_is_header_plus_silence() {
-        let chunk = priming_chunk();
-        assert_eq!(&chunk[..44], &wav_header());
-        assert_eq!(chunk.len(), 44 + PRIMING_FRAMES * CHANNELS as usize * 2);
-        assert!(chunk[44..].iter().all(|byte| *byte == 0));
     }
 
     #[test]

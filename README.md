@@ -56,7 +56,7 @@ The static pages `/`, `/app.js`, `/styles.css`, `/manifest.webmanifest`, `/icon.
 
 `--no-auth` (or `AUDIOBRIDGE_NO_AUTH=1|true|yes`, case-insensitive, or `no_auth = true` in `config.toml`) turns off token checks on the web receiver: anyone on the LAN opens `http://HOST:8765/` with no token and no pairing, and the rate limiter is skipped. The daemon still generates and stores its token, and the native iOS app (ABP/1) still pairs with a token QR; only the web routes are open. Startup logs a loud `AUTH DISABLED (--no-auth)` warning.
 
-Risk: any device on the LAN — guests, IoT gadgets, compromised phones — can connect, hear the captured audio (`/stream.wav`, `/ws`), and change settings and volume (`/api/settings`, `/api/volume`). Use it only on LANs where every device is trusted; never with port forwarding or on shared/guest networks.
+Risk: any device on the LAN — guests, IoT gadgets, compromised phones — can connect, hear the captured audio (`/stream.mp3`, `/ws`), and change settings and volume (`/api/settings`, `/api/volume`). Use it only on LANs where every device is trusted; never with port forwarding or on shared/guest networks.
 
 Persist it across reboots by adding the flag to the service unit, e.g. `ExecStart=%h/.local/bin/audiobridge --static-token --mode balanced --no-auth`, then `systemctl --user daemon-reload` and restart the service.
 

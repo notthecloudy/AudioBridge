@@ -200,6 +200,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1254ebf6529f3763c491acfb5ab6e960809e3c75a38584cc664f8c5667fb7107"
 
 [[package]]
+name = "audio2mp3-core"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90a29bb6aae828cd82b705981f5340fba5d13f2175ded67d60b81420d4afb31a"
+
+[[package]]
 name = "audioadapter"
 version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -245,6 +251,7 @@ name = "audiobridge-daemon"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "audio2mp3-core",
  "audiobridge-abp",
  "audiobridge-core",
  "axum",

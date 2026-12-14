@@ -9,6 +9,7 @@ audiobridge-abp = { path = "../abp" }
 audiobridge-core = { path = "../core" }
 anyhow.workspace = true
 bytes.workspace = true
+audio2mp3-core.workspace = true
 opus.workspace = true
 webrtc.workspace = true
 axum.workspace = true

@@ -164,7 +164,7 @@ fn http(port: u16, method: &str, path: &str, body: Option<&str>) -> Response {
     try_http(port, method, path, body).expect("HTTP request to daemon")
 }
 
-/// Status line only, without reading the body to the end: `/stream.wav` is an
+/// Status line only, without reading the body to the end: `/stream.mp3` is an
 /// endless stream when capture is available, so `read_to_string` would block.
 fn http_status_only(port: u16, path: &str) -> u16 {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to daemon");
@@ -325,7 +325,7 @@ fn no_auth_flag_allows_status_stream_and_pair_without_token() {
     }
 
     // 200 when capture runs, 503 when unavailable in the test env; never 401.
-    let stream_status = http_status_only(port, "/stream.wav");
+    let stream_status = http_status_only(port, "/stream.mp3");
     assert_ne!(
         stream_status, 401,
         "no-auth stream must not require a token"
@@ -333,7 +333,7 @@ fn no_auth_flag_allows_status_stream_and_pair_without_token() {
     assert_ne!(stream_status, 429, "no-auth must skip the rate limiter");
     assert!(
         stream_status == 200 || stream_status == 503,
-        "unexpected /stream.wav status {stream_status}"
+        "unexpected /stream.mp3 status {stream_status}"
     );
 
     let pair = http(port, "GET", "/pair", None);
@@ -364,7 +364,7 @@ fn no_auth_env_allows_status_without_token() {
     let json: serde_json::Value = serde_json::from_str(&status.body).expect("status JSON");
     assert_eq!(json["auth_required"], false);
 
-    let stream_status = http_status_only(port, "/stream.wav");
+    let stream_status = http_status_only(port, "/stream.mp3");
     assert_ne!(stream_status, 401);
 }
 

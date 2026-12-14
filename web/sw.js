@@ -1,4 +1,4 @@
-const CACHE = 'audiobridge-shell-v3';
+const CACHE = 'audiobridge-shell-v4';
 const SHELL = ['/', '/styles.css', '/app.js', '/manifest.webmanifest', '/icon.svg'];
 
 self.addEventListener('install', (event) => {
@@ -16,7 +16,7 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   // Never intercept media: iOS Safari buffers an intercepted streaming
   // response instead of feeding it to the <audio> element, so the endless
-  // WAV stream (and any ranged media request) must go straight to network.
-  if (url.pathname === '/stream.wav' || event.request.headers.has('range')) return;
+  // MP3 stream (and any ranged media request) must go straight to network.
+  if (url.pathname === '/stream.mp3' || event.request.headers.has('range')) return;
   event.respondWith(fetch(event.request).catch(async () => (await caches.match(event.request)) || Response.error()));
 });

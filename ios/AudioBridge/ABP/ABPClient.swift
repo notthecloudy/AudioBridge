@@ -233,9 +233,9 @@ final class ABPClient {
     private func handleConnectionState(_ state: NWConnection.State) {
         switch state {
         case .ready:
-            if let connection {
-                metrics.pathStatus = Self.pathStatusLabel(connection.currentPath.status)
-                if let remote = connection.currentPath.remoteEndpoint {
+            if let connection, let path = connection.currentPath {
+                metrics.pathStatus = Self.pathStatusLabel(path.status)
+                if let remote = path.remoteEndpoint {
                     metrics.endpoint = "\(remote)"
                 }
             }
@@ -246,8 +246,8 @@ final class ABPClient {
                 handshake.start(token: config.token, name: config.name, mode: config.mode)
             }
         case .waiting:
-            if let connection {
-                metrics.pathStatus = Self.pathStatusLabel(connection.currentPath.status)
+            if let connection, let path = connection.currentPath {
+                metrics.pathStatus = Self.pathStatusLabel(path.status)
             }
             if isEstablished {
                 publishMetrics()
